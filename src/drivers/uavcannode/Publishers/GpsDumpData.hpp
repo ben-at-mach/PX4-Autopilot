@@ -34,6 +34,7 @@
 #pragma once
 
 #include "UavcanPublisherBase.hpp"
+#include "../allocator.hpp"
 
 #include <uavcan/equipment/gnss/GpsDump.hpp>
 
@@ -50,10 +51,11 @@ class GpsDumpPub :
 	private uavcan::Publisher<uavcan::equipment::gnss::GpsDump>
 {
 public:
-	GpsDumpPub(px4::WorkItem *work_item, uavcan::INode &node) :
+	GpsDumpPub(px4::WorkItem *work_item, uavcan::INode &node, const uavcan_node::Allocator &allocator) :
 		UavcanPublisherBase(uavcan::equipment::gnss::GpsDump::DefaultDataTypeID),
 		uORB::SubscriptionCallbackWorkItem(work_item, ORB_ID(gps_dump)),
-		uavcan::Publisher<uavcan::equipment::gnss::GpsDump>(node)
+		uavcan::Publisher<uavcan::equipment::gnss::GpsDump>(node),
+		_allocator(allocator)
 	{
 		this->setPriority(uavcan::TransferPriority::NumericallyMax);
 	}
@@ -76,7 +78,7 @@ public:
 		bool updated = false;
 
 		// Drain all available messages from the queue and publish to CAN.
-		while ((updated = uORB::SubscriptionCallbackWorkItem::update(&gps_dump))) {
+		while (txQueueHasRoom() && (updated = uORB::SubscriptionCallbackWorkItem::update(&gps_dump))) {
 
 			unsigned current_generation = uORB::SubscriptionCallbackWorkItem::get_last_generation();
 
@@ -124,5 +126,17 @@ public:
 		// ensure callback is registered
 		uORB::SubscriptionCallbackWorkItem::registerCallback();
 	}
+private:
+	// Each queued CAN frame holds one block of the node's pool, and the TX queue is
+	// capped at 126 frames. A 79-byte chunk is 12 frames.
+	static constexpr uint16_t FramesPerChunk = 12;
+	static constexpr uint16_t MaxPoolBlocksInUse = 60;
+
+	bool txQueueHasRoom() const
+	{
+		return _allocator.getNumAllocatedBlocks() + FramesPerChunk <= MaxPoolBlocksInUse;
+	}
+
+	const uavcan_node::Allocator &_allocator;
 };
 } // namespace uavcannode
