@@ -7,6 +7,7 @@ This is a port of the Python driver in `~/mach/iridium`. It has not been tested 
 ## Contents
 
 - [Architecture](#architecture)
+- [Wiring](#wiring)
 - [Driver](#driver)
 - [uORB messages](#uorb-messages)
 - [CAN node and DroneCAN](#can-node-and-dronecan)
@@ -103,6 +104,33 @@ sequenceDiagram
     F->>O2: iridium_apnt_response
     O2->>S: result (3 s timeout in the driver)
 ```
+
+## Wiring
+
+The receiver needs a UART link and 5 V power. On the PX4 side the UART is a 6-pin JST-GH port that follows the Pixhawk connector standard: the UART I2C port on an ARK CANnode, or a TELEM or basic GPS (UART/I2C) port on a flight controller. On the receiver side it is a 6-pin Picoclasp connector, and power comes in through USB-C.
+
+![Wiring from a PX4 6-pin JST-GH UART port to the receiver Picoclasp UART connector and USB-C power plug](iridium_apnt_wiring.svg)
+
+| PX4 6-pin JST-GH | Signal | Receiver |
+| --- | --- | --- |
+| 1 | 5 V | USB-C VBUS |
+| 2 | TX (UART out, 3.3 V) | Picoclasp pin 2, RX |
+| 3 | RX (UART in, 3.3 V) | Picoclasp pin 3, TX |
+| 4, 5 | SCL, SDA (CTS, RTS on a TELEM port) | not connected |
+| 6 | GND | USB-C GND |
+
+- The harness is straight through: pin 2 to pin 2 and pin 3 to pin 3. The signal names cross (PX4 TX goes to receiver RX), the pin numbers do not.
+- The link is NMEA at 115200 8N1.
+- On the `ark_cannode_apnt` build the receiver is on the GPS 1 UART (`/dev/ttyS0`) and `IAPNT_CFG` defaults to 201. On a flight controller, set `IAPNT_CFG` to the port in use.
+
+These points are assumptions, not confirmed against the receiver documentation. Check them before applying power:
+
+- The receiver's UART is 3.3 V logic.
+- The USB-C plug carries power only. If the receiver does not power up from bare 5 V, add a 56 kΩ pull-up from CC1 to VBUS in the plug (the USB-A to USB-C cable convention).
+- The UART returns through PX4 pin 6 and the USB-C GND, which must be the receiver's board ground. If the Picoclasp has a ground pin, connect it to PX4 pin 6 as well.
+- The receiver's current draw is within what the 5 V pin of the port can supply.
+- Picoclasp pins other than 2 and 3 stay open unless the receiver documentation assigns them. One of them may be a PPS output.
+- Tag both ends of each wire with its PX4 pin number and check continuity before applying power.
 
 ## Driver
 
