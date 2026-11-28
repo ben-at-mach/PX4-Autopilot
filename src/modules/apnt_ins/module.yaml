@@ -1,0 +1,181 @@
+module_name: APNT INS
+
+parameters:
+    - group: APNT INS
+      definitions:
+        APNT_EN:
+          description:
+            short: Enable the APNT INS filter
+            long: |
+              Runs the ECEF INS EKF aided by Iridium APNT range rate, pseudorange and baro next to EKF2.
+              It is initialized from EKF2 and published as apnt_ins_state; no controller uses it.
+          type: boolean
+          default: 0
+          reboot_required: true
+        APNT_SIG_A:
+          description:
+            short: Accelerometer noise
+            long: Velocity random walk density.
+          type: float
+          unit: m/s^2/sqrt(Hz)
+          decimal: 4
+          min: 0
+          max: 1
+          default: 0.005
+        APNT_SIG_G:
+          description:
+            short: Gyro noise
+            long: Angle random walk density.
+          type: float
+          decimal: 5
+          min: 0
+          max: 0.1
+          default: 0.0005
+        APNT_SIG_BG:
+          description:
+            short: Gyro bias walk
+            long: Gyro bias random walk density.
+          type: float
+          decimal: 7
+          min: 0
+          max: 0.001
+          default: 2e-6
+        APNT_SIG_BA:
+          description:
+            short: Accelerometer bias walk
+            long: Accelerometer bias random walk density.
+          type: float
+          decimal: 6
+          min: 0
+          max: 0.1
+          default: 1e-4
+        APNT_Q_DRIFT:
+          description:
+            short: Clock drift walk
+            long: Process noise density of the receiver clock drift.
+          type: float
+          decimal: 5
+          min: 0
+          max: 1
+          default: 7e-4
+        APNT_Q_BARO:
+          description:
+            short: Baro bias walk
+            long: Process noise density of the baro bias.
+          type: float
+          decimal: 4
+          min: 0
+          max: 10
+          default: 1e-3
+        APNT_Q_CLK:
+          description:
+            short: Clock bias noise
+            long: Process noise density of the clock bias on top of cb' = drift.
+          type: float
+          decimal: 2
+          min: 0
+          max: 1000
+          default: 1
+        APNT_RR_SIG:
+          description:
+            short: Range rate sigma
+            long: Multiplied by 1.6 below 45 dB-Hz.
+          type: float
+          unit: m/s
+          decimal: 2
+          min: 0.01
+          max: 50
+          default: 0.5
+        APNT_RR_GATE:
+          description:
+            short: Range rate gate
+            long: Innovation gate.
+          type: float
+          decimal: 1
+          min: 1
+          max: 100
+          default: 20
+        APNT_PR_SIG0:
+          description:
+            short: Pseudorange sigma, C/N0 >= 52
+          type: float
+          unit: m
+          decimal: 0
+          min: 1
+          max: 5000
+          default: 100
+        APNT_PR_SIG1:
+          description:
+            short: Pseudorange sigma, C/N0 47 to 52
+          type: float
+          unit: m
+          decimal: 0
+          min: 1
+          max: 5000
+          default: 165
+        APNT_PR_SIG2:
+          description:
+            short: Pseudorange sigma, C/N0 42 to 47
+          type: float
+          unit: m
+          decimal: 0
+          min: 1
+          max: 5000
+          default: 250
+        APNT_PR_SIG3:
+          description:
+            short: Pseudorange sigma, C/N0 below 42
+          type: float
+          unit: m
+          decimal: 0
+          min: 1
+          max: 5000
+          default: 350
+        APNT_PR_GATE:
+          description:
+            short: Pseudorange gate
+            long: Innovation gate.
+          type: float
+          decimal: 1
+          min: 1
+          max: 100
+          default: 6
+        APNT_BARO_SIG:
+          description:
+            short: Baro height sigma
+          type: float
+          unit: m
+          decimal: 1
+          min: 0.1
+          max: 100
+          default: 3
+        APNT_D0:
+          description:
+            short: Initial clock drift
+            long: Receiver clock drift seen by range rate at start; estimated afterwards.
+          type: float
+          unit: m/s
+          decimal: 2
+          min: -100
+          max: 100
+          default: -7.75
+        APNT_DLY_MIN:
+          description:
+            short: Minimum Iridium latency
+            long: Assumed minimum delay between the time of validity and reception on the FMU. The delay of each measurement is its excess over the smallest observed latency plus this value.
+          type: float
+          unit: s
+          decimal: 3
+          min: 0
+          max: 2
+          default: 0.12
+        APNT_DLY_MAX:
+          description:
+            short: Maximum Iridium delay
+            long: Measurements older than this are dropped.
+          type: float
+          unit: s
+          decimal: 2
+          min: 0.1
+          max: 5
+          default: 1.0

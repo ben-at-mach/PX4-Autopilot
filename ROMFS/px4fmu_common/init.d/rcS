@@ -448,6 +448,11 @@ else
 		ekf2 start &
 	fi
 
+if param compare -s APNT_EN 1
+then
+	apnt_ins start
+fi
+
 	if param compare -s LPE_EN 1
 	then
 		local_position_estimator start

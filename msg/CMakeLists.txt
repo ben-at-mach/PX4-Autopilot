@@ -126,6 +126,8 @@ set(msg_files
 	InputRc.msg
 	InternalCombustionEngineControl.msg
 	InternalCombustionEngineStatus.msg
+	ApntInsAidSource.msg
+	ApntInsState.msg
 	IridiumApntCommand.msg
 	IridiumApntPosition.msg
 	IridiumApntPps.msg

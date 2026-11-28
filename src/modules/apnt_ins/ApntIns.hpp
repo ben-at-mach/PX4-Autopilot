@@ -1,0 +1,153 @@
+/****************************************************************************
+ *
+ *   Copyright (c) 2026 PX4 Development Team. All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in
+ *    the documentation and/or other materials provided with the
+ *    distribution.
+ * 3. Neither the name PX4 nor the names of its contributors may be
+ *    used to endorse or promote products derived from this software
+ *    without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
+ * FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
+ * COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
+ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
+ * BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS
+ * OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED
+ * AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
+ * ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ *
+ ****************************************************************************/
+
+#pragma once
+
+#include "apnt_ins_core.hpp"
+
+#include <drivers/drv_hrt.h>
+#include <px4_platform_common/px4_config.h>
+#include <px4_platform_common/defines.h>
+#include <px4_platform_common/module.h>
+#include <px4_platform_common/module_params.h>
+#include <px4_platform_common/px4_work_queue/ScheduledWorkItem.hpp>
+#include <uORB/Publication.hpp>
+#include <uORB/Subscription.hpp>
+#include <uORB/SubscriptionCallback.hpp>
+#include <uORB/topics/apnt_ins_aid_source.h>
+#include <uORB/topics/apnt_ins_state.h>
+#include <uORB/topics/estimator_sensor_bias.h>
+#include <uORB/topics/iridium_apnt_svi.h>
+#include <uORB/topics/parameter_update.h>
+#include <uORB/topics/sensor_selection.h>
+#include <uORB/topics/vehicle_air_data.h>
+#include <uORB/topics/vehicle_attitude.h>
+#include <uORB/topics/vehicle_global_position.h>
+#include <uORB/topics/vehicle_imu.h>
+#include <uORB/topics/vehicle_local_position.h>
+
+using namespace time_literals;
+
+class ApntIns : public ModuleBase, public ModuleParams, public px4::ScheduledWorkItem
+{
+public:
+	static Descriptor desc;
+
+	ApntIns();
+	~ApntIns() override;
+
+	static int task_spawn(int argc, char *argv[]);
+	static int custom_command(int argc, char *argv[]);
+	static int print_usage(const char *reason = nullptr);
+	int print_status() override;
+
+	void start() { ScheduleNow(); }
+	void requestReset() { _reset_requested = true; }
+
+private:
+	static constexpr int MAX_IMU = 4;
+	static constexpr hrt_abstime STATE_PUBLISH_INTERVAL = 100_ms;
+	static constexpr hrt_abstime BARO_INTERVAL = 1_s;
+	static constexpr hrt_abstime INIT_INPUT_MAX_AGE = 1_s;
+	static constexpr hrt_abstime AIDED_TIMEOUT = 10_s;
+	// Allowed drift of the GPS-time to FMU-time offset between two latency minima (100 ppm)
+	static constexpr double LATENCY_FLOOR_CREEP = 1e-4;
+
+	void Run() override;
+	void updateConfig();
+	bool selectImu();
+	void releaseImu();
+	bool tryInit();
+	void processImu(const vehicle_imu_s &imu);
+	void handleSvi(const iridium_apnt_svi_s &svi, hrt_abstime now);
+	void handleBaro(hrt_abstime now);
+	void publishAid(const apnt_ins::UpdateResult &res, uint8_t source, int32_t sv_id, float delay, hrt_abstime ts_sample);
+	void publishState(hrt_abstime ts_sample);
+
+	apnt_ins::Core _core;
+
+	uORB::Subscription _imu_probe[MAX_IMU] {{ORB_ID(vehicle_imu), 0}, {ORB_ID(vehicle_imu), 1}, {ORB_ID(vehicle_imu), 2}, {ORB_ID(vehicle_imu), 3}};
+	uORB::SubscriptionCallbackWorkItem _imu_subs[MAX_IMU] {
+		{this, ORB_ID(vehicle_imu), 0}, {this, ORB_ID(vehicle_imu), 1}, {this, ORB_ID(vehicle_imu), 2}, {this, ORB_ID(vehicle_imu), 3}};
+	uORB::Subscription _sensor_selection_sub{ORB_ID(sensor_selection)};
+	uORB::Subscription _parameter_update_sub{ORB_ID(parameter_update)};
+	uORB::Subscription _svi_sub{ORB_ID(iridium_apnt_svi)};
+	uORB::Subscription _air_data_sub{ORB_ID(vehicle_air_data)};
+	uORB::Subscription _attitude_sub{ORB_ID(vehicle_attitude)};
+	uORB::Subscription _global_position_sub{ORB_ID(vehicle_global_position)};
+	uORB::Subscription _local_position_sub{ORB_ID(vehicle_local_position)};
+	uORB::Subscription _sensor_bias_sub{ORB_ID(estimator_sensor_bias)};
+
+	uORB::Publication<apnt_ins_state_s> _state_pub{ORB_ID(apnt_ins_state)};
+	uORB::Publication<apnt_ins_aid_source_s> _aid_pub{ORB_ID(apnt_ins_aid_source)};
+
+	int _imu_idx{-1};
+	uint32_t _accel_device_id{0};
+	uint32_t _gyro_device_id{0};
+
+	bool _initialized{false};
+	bool _reset_requested{false};
+	hrt_abstime _last_publish{0};
+	hrt_abstime _last_baro{0};
+	hrt_abstime _last_aiding{0};
+	hrt_abstime _last_imu_sample{0};
+	float _last_delay{0.f};
+
+	// latency floor tracker for the GPS time to FMU time mapping
+	bool _latency_floor_valid{false};
+	double _latency_floor_us{0.0};
+	hrt_abstime _latency_floor_time{0};
+
+	uint32_t _n_rr_fused{0}, _n_rr_rejected{0}, _n_pr_fused{0}, _n_pr_rejected{0}, _n_dropped{0}, _n_resets{0};
+
+	DEFINE_PARAMETERS(
+		(ParamFloat<px4::params::APNT_SIG_A>) _param_sig_a,
+		(ParamFloat<px4::params::APNT_SIG_G>) _param_sig_g,
+		(ParamFloat<px4::params::APNT_SIG_BG>) _param_sig_bg,
+		(ParamFloat<px4::params::APNT_SIG_BA>) _param_sig_ba,
+		(ParamFloat<px4::params::APNT_Q_DRIFT>) _param_q_drift,
+		(ParamFloat<px4::params::APNT_Q_BARO>) _param_q_baro,
+		(ParamFloat<px4::params::APNT_Q_CLK>) _param_q_clk,
+		(ParamFloat<px4::params::APNT_RR_SIG>) _param_rr_sig,
+		(ParamFloat<px4::params::APNT_RR_GATE>) _param_rr_gate,
+		(ParamFloat<px4::params::APNT_PR_SIG0>) _param_pr_sig0,
+		(ParamFloat<px4::params::APNT_PR_SIG1>) _param_pr_sig1,
+		(ParamFloat<px4::params::APNT_PR_SIG2>) _param_pr_sig2,
+		(ParamFloat<px4::params::APNT_PR_SIG3>) _param_pr_sig3,
+		(ParamFloat<px4::params::APNT_PR_GATE>) _param_pr_gate,
+		(ParamFloat<px4::params::APNT_BARO_SIG>) _param_baro_sig,
+		(ParamFloat<px4::params::APNT_D0>) _param_d0,
+		(ParamFloat<px4::params::APNT_DLY_MIN>) _param_dly_min,
+		(ParamFloat<px4::params::APNT_DLY_MAX>) _param_dly_max
+	)
+};
