@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "apnt_ins_core.hpp"
+#include "apnt_ins_output.hpp"
 
 using namespace apnt_ins;
 
@@ -312,4 +313,108 @@ TEST(ApntInsCore, DelayedUpdateForwardApproximation)
 			EXPECT_LT(e_approx, e_naive);
 		}
 	}
+}
+
+TEST(ApntInsOutput, EqualsFilterWithoutCorrections)
+{
+	Truth tr;
+	Core f;
+	f.init(tr.pos[0], tr.vel[0], tr.rot[0], Vec3(1e-4, 0, 0), Vec3(0, 0.02, 0), CLOCK_DRIFT, 0.0);
+	OutputPredictor out;
+	out.reset(f);
+	const Vec3 dth = tr.dtheta_dt * DT + Vec3(1e-4, 0, 0) * DT, dv = tr.dv_dt * DT + Vec3(0, 0.02, 0) * DT;
+
+	for (int i = 0; i < 4000; i++) {
+		f.propagate(dth, dv, DT);
+		out.step(f, dth, dv, DT);
+	}
+
+	EXPECT_LT((out.position() - f.position()).norm(), 1e-6);
+	EXPECT_LT((out.velocity() - f.velocity()).norm(), 1e-9);
+	EXPECT_LT(out.pendingPosition(), 1e-6f);
+	EXPECT_NEAR(out.angularVelocity()(0), 0.0 + (tr.dtheta_dt)(0) / 1.0 * 0.0 + (dth(0) / DT - 1e-4), 1e-9);
+}
+
+TEST(ApntInsOutput, FilterJumpIsAppliedSmoothlyAndConverges)
+{
+	Truth tr;
+	Core f;
+	f.init(tr.pos[0], tr.vel[0], tr.rot[0], Vec3(), Vec3(), CLOCK_DRIFT, 0.0);
+	OutputPredictor out;
+	out.reset(f);
+	const Vec3 dth = tr.dtheta_dt * DT, dv = tr.dv_dt * DT;
+
+	for (int i = 0; i < 400; i++) { f.propagate(dth, dv, DT); out.step(f, dth, dv, DT); }
+
+	// the filter state jumps by 100 m in position, 2 m/s in velocity and 0.2 rad in attitude (as a re-init would)
+	const Vec3 jp(60, -60, 50), jv(1, 1, 1);
+	f.init(f.position() + jp, f.velocity() + jv, orthonormalize(expmSo3(Vec3(0.1, 0.1, 0.1)) * f.rotation()), Vec3(), Vec3(),
+	       CLOCK_DRIFT, 0.0);
+	const OutputConfig cfg;
+	double max_step_excess = 0.0, max_att_step = 0.0;
+	Vec3 prev = out.position();
+	Mat3 prevR = out.rotation();
+	double t_converged = -1.0;
+
+	for (int i = 0; i < 6000; i++) {
+		f.propagate(dth, dv, DT);
+		out.step(f, dth, dv, DT);
+		// position change beyond what the IMU-propagated velocity produces, i.e. the applied correction
+		max_step_excess = std::max(max_step_excess, (out.position() - prev - out.velocity() * DT).norm());
+		const Mat3 dR = out.rotation() * prevR.T();
+		max_att_step = std::max(max_att_step, std::acos(std::min(1.0, 0.5 * (dR(0, 0) + dR(1, 1) + dR(2, 2) - 1.0))));
+		prev = out.position(); prevR = out.rotation();
+
+		if (t_converged < 0 && out.pendingPosition() < 0.05f && out.pendingAttitude() < 1e-3f) { t_converged = i * DT; }
+	}
+
+	printf("output predictor: 100 m jump, max extra step %.4f m/sample (limit %.4f), max attitude step %.2e rad (limit %.2e), converged after %.1f s\n",
+	       max_step_excess, cfg.slew_pos * DT, max_att_step, cfg.slew_att * DT, t_converged);
+	EXPECT_LT(max_step_excess, cfg.slew_pos * DT * 1.05 + 1e-3);
+	EXPECT_LT(max_att_step, cfg.slew_att * DT * 1.05 + 1e-6);
+	EXPECT_GT(t_converged, 5.0);  // the slew limit spreads a 100 m correction over seconds
+	EXPECT_LT(t_converged, 29.0);
+	EXPECT_LT((out.position() - f.position()).norm(), 0.1);
+	EXPECT_LT((out.velocity() - f.velocity()).norm(), 0.05);
+}
+
+TEST(ApntInsOutput, SnapsOnLargeJump)
+{
+	Truth tr;
+	Core f;
+	f.init(tr.pos[0], tr.vel[0], tr.rot[0], Vec3(), Vec3(), CLOCK_DRIFT, 0.0);
+	OutputPredictor out;
+	out.reset(f);
+	const Vec3 dth = tr.dtheta_dt * DT, dv = tr.dv_dt * DT;
+	f.init(f.position() + Vec3(5000, 0, 0), f.velocity(), f.rotation(), Vec3(), Vec3(), CLOCK_DRIFT, 0.0);
+	f.propagate(dth, dv, DT);
+	out.step(f, dth, dv, DT);
+	EXPECT_LT((out.position() - f.position()).norm(), 1e-6);
+}
+
+TEST(ApntInsFrames, VcllAndLtp)
+{
+	Truth tr; // body = NED at (LAT, LON)
+	const VcllState v = toVcll(tr.pos[0], tr.vel[0], tr.rot[0]);
+	EXPECT_NEAR(v.lat, LAT, 1e-9);
+	EXPECT_NEAR(v.lon, LON, 1e-9);
+	EXPECT_NEAR(v.alt, 5000.0, 1e-4);
+	EXPECT_NEAR(v.vel_ned(0), 100.0, 1e-6);
+	EXPECT_NEAR(v.vel_ned(1), 0.0, 1e-6);
+	EXPECT_NEAR(v.R_nb(0, 0), 1.0, 1e-9); // body aligned with NED at the vehicle
+
+	// a vehicle 100 km north of the LTP origin, flying the same attitude relative to its own local level
+	Ltp ltp;
+	ltp.setOrigin(LAT, LON, 5000.0);
+	const double dlat = 100e3 / WGS84_A; // approximate; the check below is on the geometry, not on the exact distance
+	const Vec3 p = geodeticToEcef(LAT + dlat, LON, 5000.0);
+	const Vec3 pl = ltp.position(p);
+	EXPECT_NEAR(pl(0), 100e3, 1.5e3);
+	EXPECT_NEAR(pl(1), 0.0, 1.0);
+	EXPECT_NEAR(pl(2), 785.0, 60.0); // earth curvature: the vehicle is below the tangent plane (down is positive)
+	EXPECT_NEAR(ltp.position(ltp.origin_ecef).norm(), 0.0, 1e-6);
+	const VcllState vv = toVcll(p, tr.vel[0], rotNedToEcef(LAT + dlat, LON));
+	const Mat3 R_ltp = ltp.attitude(rotNedToEcef(LAT + dlat, LON));
+	EXPECT_NEAR(vv.R_nb(0, 0), 1.0, 1e-9);
+	EXPECT_GT(std::acos(std::min(1.0, 0.5 * (R_ltp(0, 0) + R_ltp(1, 1) + R_ltp(2, 2) - 1.0))), 0.01); // LTP and VCLL attitudes differ
 }

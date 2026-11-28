@@ -34,6 +34,7 @@
 #pragma once
 
 #include "apnt_ins_core.hpp"
+#include "apnt_ins_output.hpp"
 
 #include <drivers/drv_hrt.h>
 #include <px4_platform_common/px4_config.h>
@@ -41,11 +42,14 @@
 #include <px4_platform_common/module.h>
 #include <px4_platform_common/module_params.h>
 #include <px4_platform_common/px4_work_queue/ScheduledWorkItem.hpp>
+#include <lib/geo/geo.h>
 #include <uORB/Publication.hpp>
 #include <uORB/Subscription.hpp>
 #include <uORB/SubscriptionCallback.hpp>
 #include <uORB/topics/apnt_ins_aid_source.h>
+#include <uORB/topics/apnt_ins_nav.h>
 #include <uORB/topics/apnt_ins_state.h>
+#include <uORB/topics/vehicle_odometry.h>
 #include <uORB/topics/estimator_sensor_bias.h>
 #include <uORB/topics/iridium_apnt_svi.h>
 #include <uORB/topics/parameter_update.h>
@@ -93,8 +97,17 @@ private:
 	void handleBaro(hrt_abstime now);
 	void publishAid(const apnt_ins::UpdateResult &res, uint8_t source, int32_t sv_id, float delay, hrt_abstime ts_sample);
 	void publishState(hrt_abstime ts_sample);
+	void publishOutputs(hrt_abstime ts_sample);
+	void rotatedVariance(int idx, const apnt_ins::Mat3 &R, float out[3]) const;
+	static matrix::Quatf toQuatf(const apnt_ins::Mat3 &R);
 
 	apnt_ins::Core _core;
+	apnt_ins::OutputPredictor _out;
+	apnt_ins::Ltp _ltp;
+	MapProjection _map;
+	hrt_abstime _ref_timestamp{0};
+	double _msl_offset{0.0};      // ellipsoid height minus AMSL height at init [m]
+	hrt_abstime _last_output{0};
 
 	uORB::Subscription _imu_probe[MAX_IMU] {{ORB_ID(vehicle_imu), 0}, {ORB_ID(vehicle_imu), 1}, {ORB_ID(vehicle_imu), 2}, {ORB_ID(vehicle_imu), 3}};
 	uORB::SubscriptionCallbackWorkItem _imu_subs[MAX_IMU] {
@@ -110,6 +123,11 @@ private:
 
 	uORB::Publication<apnt_ins_state_s> _state_pub{ORB_ID(apnt_ins_state)};
 	uORB::Publication<apnt_ins_aid_source_s> _aid_pub{ORB_ID(apnt_ins_aid_source)};
+	uORB::Publication<apnt_ins_nav_s> _nav_pub{ORB_ID(apnt_ins_nav)};
+	uORB::Publication<vehicle_odometry_s> _odom_pub{ORB_ID(apnt_ins_odometry)};
+	uORB::Publication<vehicle_local_position_s> _lpos_pub{ORB_ID(apnt_ins_local_position)};
+	uORB::Publication<vehicle_global_position_s> _gpos_pub{ORB_ID(apnt_ins_global_position)};
+	uORB::Publication<vehicle_attitude_s> _att_pub{ORB_ID(apnt_ins_attitude)};
 
 	int _imu_idx{-1};
 	uint32_t _accel_device_id{0};
@@ -148,6 +166,13 @@ private:
 		(ParamFloat<px4::params::APNT_BARO_SIG>) _param_baro_sig,
 		(ParamFloat<px4::params::APNT_D0>) _param_d0,
 		(ParamFloat<px4::params::APNT_DLY_MIN>) _param_dly_min,
-		(ParamFloat<px4::params::APNT_DLY_MAX>) _param_dly_max
+		(ParamFloat<px4::params::APNT_DLY_MAX>) _param_dly_max,
+		(ParamInt<px4::params::APNT_OUT_RATE>) _param_out_rate,
+		(ParamFloat<px4::params::APNT_OUT_TAU_P>) _param_out_tau_p,
+		(ParamFloat<px4::params::APNT_OUT_TAU_V>) _param_out_tau_v,
+		(ParamFloat<px4::params::APNT_OUT_TAU_A>) _param_out_tau_a,
+		(ParamFloat<px4::params::APNT_OUT_SLW_P>) _param_out_slw_p,
+		(ParamFloat<px4::params::APNT_OUT_SLW_V>) _param_out_slw_v,
+		(ParamFloat<px4::params::APNT_OUT_SLW_A>) _param_out_slw_a
 	)
 };

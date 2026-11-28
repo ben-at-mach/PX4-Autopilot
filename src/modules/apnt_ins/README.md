@@ -33,6 +33,27 @@ Delays below 1 ms are applied without compensation. Baro is applied at arrival.
 
 `time_of_validity_us` is GPS time and has no known relation to the FMU clock, and PPS is not used. The module tracks the smallest observed (reception - validity), creeping up at 100 ppm so it follows clock drift, and takes delay = (latency - floor) + `APNT_DLY_MIN` + queue age. `APNT_DLY_MIN` (0.12 s) is the median-to-p5 latency measured on the Jetson serial path; it is not measured on the CANnode path. Measurements with delay above `APNT_DLY_MAX` are dropped.
 
+## Outputs
+
+`apnt_ins_state` and `apnt_ins_aid_source` describe the filter. The output predictor is a second copy of the state that
+runs on the same IMU increments (same strapdown code) and tracks the filter state with first-order loops and rate limits
+(`APNT_OUT_*`). It has no steps at Iridium updates and is published at the IMU rate (`APNT_OUT_RATE` 0) on:
+
+| Topic | Type | Content |
+|---|---|---|
+| `apnt_ins_nav` | `ApntInsNav` | ECEF position, velocity, attitude; VCLL (geodetic position, NED velocity, attitude relative to NED at the vehicle); LTP (position, velocity, attitude relative to NED fixed at the origin); body rates; unapplied correction |
+| `apnt_ins_odometry` | `vehicle_odometry` | Local position in the EKF2 map-projection frame, NED velocity, attitude relative to NED at the vehicle |
+| `apnt_ins_local_position` | `vehicle_local_position` | Same origin as EKF2 (taken from it at init) |
+| `apnt_ins_global_position` | `vehicle_global_position` | Latitude, longitude, ellipsoid and MSL height |
+| `apnt_ins_attitude` | `vehicle_attitude` | Attitude relative to NED at the vehicle |
+
+VCLL is the vehicle-carried local-level frame (NED axes follow the vehicle). LTP is a fixed tangent plane at the origin.
+They differ in attitude and velocity axes once the vehicle has moved. The `apnt_ins_odometry` / `local_position` /
+`attitude` topics follow the PX4 convention (VCLL attitude and velocity, local-origin position). The three `Alias` topics are
+added to the `TOPICS` lines of the existing EKF2 message definitions. No controller reads them. See `CLOSED_LOOP_PLAN.md`.
+
+Known gaps: reset deltas (`delta_xy`, `delta_heading`, ...) are not filled; the covariance used for the reported accuracy is
+up to 100 ms old; the module still runs on `lp_default`.
 ## Numerics
 
 Position, velocity, attitude, and clock bias are double (the H753 has a double FPU; not checked against the board build flags). Covariance is float. The clock bias is stored relative to the first pseudorange, whose ~1e14 m constant is kept in a separate double. The first pseudorange only sets that reference. 18x18 products are written as loops so the work-queue stack (`lp_default`) holds no matrix temporaries.

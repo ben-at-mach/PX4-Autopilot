@@ -172,6 +172,23 @@ inline Mat3 rotNedToEcef(double lat, double lon)
 	return R;
 }
 
+/**
+ * ECEF strapdown step with bias-corrected body increments. acc is the coordinate acceleration (specific force plus gravity
+ * minus Coriolis) and f_dt the specific-force increment, both in ECEF.
+ */
+inline void strapdown(Vec3 &pos, Vec3 &vel, Mat3 &R, const Vec3 &dtheta, const Vec3 &dvb, double dt, Vec3 &acc, Vec3 &f_dt)
+{
+	const Vec3 om = earthRate();
+	const Mat3 Rn = expmSo3(om * (-dt)) * R * expmSo3(dtheta);
+	f_dt = ((R + Rn) * 0.5) * dvb;
+	const Vec3 a_dt = f_dt + gravity(pos) * dt - om.cross(vel) * (2.0 * dt);
+	const Vec3 vn = vel + a_dt;
+	pos = pos + (vel + vn) * (0.5 * dt);
+	vel = vn;
+	R = Rn;
+	acc = a_dt / dt;
+}
+
 struct Config {
 	// process noise densities
 	float sig_a{0.005f};      // accel noise [m/s^2/sqrt(Hz)]
@@ -247,18 +264,9 @@ public:
 	{
 		if (!_initialized || !(dt > 0.0) || dt >= 0.05) { return; }
 
-		const Vec3 dth = delta_angle - _bg * dt;
-		const Vec3 dvb = delta_velocity - _ba * dt;
-		const Vec3 om = earthRate();
-		const Mat3 Rn = expmSo3(om * (-dt)) * _R * expmSo3(dth);
-		const Vec3 f_dt = ((_R + Rn) * 0.5) * dvb;
-		const Vec3 a_dt = f_dt + gravity(_pos) * dt - om.cross(_vel) * (2.0 * dt);
-		const Vec3 vn = _vel + a_dt;
-		_pos = _pos + (_vel + vn) * (0.5 * dt);
-		_vel = vn;
-		_R = Rn;
+		Vec3 f_dt;
+		strapdown(_pos, _vel, _R, delta_angle - _bg * dt, delta_velocity - _ba * dt, dt, _acc, f_dt);
 		_cb += _d * dt;
-		_acc = a_dt / dt;
 		_fe = f_dt / dt;
 		_acc_dt += static_cast<float>(dt);
 		_f_dt = _f_dt + f_dt;

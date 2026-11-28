@@ -179,3 +179,68 @@ parameters:
           min: 0.1
           max: 5
           default: 1.0
+        APNT_OUT_RATE:
+          description:
+            short: Output predictor publish rate
+            long: Rate of the smooth output topics. 0 publishes at every IMU sample.
+          type: int32
+          unit: Hz
+          min: 0
+          max: 1000
+          default: 0
+        APNT_OUT_TAU_P:
+          description:
+            short: Output predictor position time constant
+            long: Time constant of the first-order tracking of the filter position by the output state.
+          type: float
+          unit: s
+          decimal: 2
+          min: 0.05
+          max: 5
+          default: 0.25
+        APNT_OUT_TAU_V:
+          description:
+            short: Output predictor velocity time constant
+          type: float
+          unit: s
+          decimal: 2
+          min: 0.05
+          max: 5
+          default: 0.25
+        APNT_OUT_TAU_A:
+          description:
+            short: Output predictor attitude time constant
+          type: float
+          unit: s
+          decimal: 2
+          min: 0.05
+          max: 10
+          default: 0.5
+        APNT_OUT_SLW_P:
+          description:
+            short: Output predictor position slew limit
+            long: Largest rate at which a position correction is applied to the output. A 100 m correction takes 10 s at the default.
+          type: float
+          unit: m/s
+          decimal: 1
+          min: 0.5
+          max: 100
+          default: 10
+        APNT_OUT_SLW_V:
+          description:
+            short: Output predictor velocity slew limit
+          type: float
+          unit: m/s^2
+          decimal: 1
+          min: 0.1
+          max: 50
+          default: 5
+        APNT_OUT_SLW_A:
+          description:
+            short: Output predictor attitude slew limit
+          type: float
+          unit: rad/s
+          decimal: 3
+          min: 0.005
+          max: 2
+          default: 0.1

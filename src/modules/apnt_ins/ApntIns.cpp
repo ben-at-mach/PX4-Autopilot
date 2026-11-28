@@ -47,6 +47,11 @@ ApntIns::ApntIns() :
 	updateConfig();
 	_state_pub.advertise();
 	_aid_pub.advertise();
+	_nav_pub.advertise();
+	_odom_pub.advertise();
+	_lpos_pub.advertise();
+	_gpos_pub.advertise();
+	_att_pub.advertise();
 }
 
 ApntIns::~ApntIns()
@@ -105,6 +110,15 @@ void ApntIns::updateConfig()
 	c.gate_pr = _param_pr_gate.get();
 	c.sig_baro = _param_baro_sig.get();
 	_core.setConfig(c);
+
+	OutputConfig oc;
+	oc.tau_pos = _param_out_tau_p.get();
+	oc.tau_vel = _param_out_tau_v.get();
+	oc.tau_att = _param_out_tau_a.get();
+	oc.slew_pos = _param_out_slw_p.get();
+	oc.slew_vel = _param_out_slw_v.get();
+	oc.slew_att = _param_out_slw_a.get();
+	_out.setConfig(oc);
 }
 
 void ApntIns::releaseImu()
@@ -229,6 +243,16 @@ bool ApntIns::tryInit()
 
 	// baro bias absorbs the MSL-to-ellipsoid offset and any baro error
 	_core.init(pos, R_en * v_ned, R_en * R_nb, bg, ba, _param_d0.get(), static_cast<double>(air.baro_alt_meter) - gpos.alt_ellipsoid);
+	// the local origin follows EKF2 so the local frame outputs are interchangeable with vehicle_local_position
+	_msl_offset = static_cast<double>(gpos.alt_ellipsoid) - static_cast<double>(gpos.alt);
+	const bool ref_ok = lpos.xy_global && lpos.z_global && std::isfinite(lpos.ref_lat) && std::isfinite(lpos.ref_lon);
+	const double ref_lat = ref_ok ? lpos.ref_lat : gpos.lat;
+	const double ref_lon = ref_ok ? lpos.ref_lon : gpos.lon;
+	const double ref_h = static_cast<double>(gpos.alt_ellipsoid) + (ref_ok ? static_cast<double>(lpos.z) : 0.0);
+	_ltp.setOrigin(math::radians(ref_lat), math::radians(ref_lon), ref_h);
+	_ref_timestamp = ref_ok ? lpos.ref_timestamp : now;
+	_map.initReference(ref_lat, ref_lon, _ref_timestamp);
+	_out.reset(_core);
 	_initialized = true;
 	_last_aiding = 0;
 	_latency_floor_valid = false;
@@ -250,6 +274,8 @@ void ApntIns::processImu(const vehicle_imu_s &imu)
 	const double dt = imu.delta_angle_dt * 1e-6;
 	_core.propagate(Vec3(imu.delta_angle[0], imu.delta_angle[1], imu.delta_angle[2]),
 			Vec3(imu.delta_velocity[0], imu.delta_velocity[1], imu.delta_velocity[2]), dt);
+	_out.step(_core, Vec3(imu.delta_angle[0], imu.delta_angle[1], imu.delta_angle[2]),
+		  Vec3(imu.delta_velocity[0], imu.delta_velocity[1], imu.delta_velocity[2]), dt);
 	_last_imu_sample = imu.timestamp_sample;
 
 	const hrt_abstime now = hrt_absolute_time();
@@ -261,12 +287,175 @@ void ApntIns::processImu(const vehicle_imu_s &imu)
 
 	handleBaro(now);
 
+	// the output predictor is published at the IMU rate unless APNT_OUT_RATE asks for less
+	const int32_t out_rate = _param_out_rate.get();
+
+	if (out_rate <= 0 || imu.timestamp_sample - _last_output >= static_cast<hrt_abstime>(1e6 / out_rate)) {
+		publishOutputs(imu.timestamp_sample);
+		_last_output = imu.timestamp_sample;
+	}
+
 	if (imu.timestamp_sample - _last_publish >= STATE_PUBLISH_INTERVAL) {
 		publishState(imu.timestamp_sample);
 		_last_publish = imu.timestamp_sample;
 	}
 }
 
+void ApntIns::publishOutputs(hrt_abstime ts_sample)
+{
+	const hrt_abstime now = hrt_absolute_time();
+	const Vec3 &p = _out.position();
+	const VcllState v = toVcll(p, _out.velocity(), _out.rotation());
+	const matrix::Quatf q_vcll = toQuatf(v.R_nb);
+	const matrix::Quatf q_ecef = toQuatf(_out.rotation());
+	const matrix::Quatf q_ltp = toQuatf(_ltp.attitude(_out.rotation()));
+	const Vec3 p_ltp = _ltp.position(p);
+	const Vec3 v_ltp = _ltp.velocity(_out.velocity());
+	const Vec3 a_ned = v.R_en.T() * _out.acceleration();
+
+	const bool aided = _last_aiding != 0 && (now - _last_aiding) < AIDED_TIMEOUT;
+	const bool valid = _initialized && _core.healthy();
+	const float pend = _out.pendingPosition();
+
+	// filter variance rotated into NED (position, velocity) and body (attitude); unapplied correction counts as error
+	float var_p[3], var_v[3], var_a[3];
+	rotatedVariance(IDX_P, v.R_en, var_p);
+	rotatedVariance(IDX_V, v.R_en, var_v);
+	rotatedVariance(IDX_TH, _out.rotation(), var_a);
+	var_p[0] += pend * pend; var_p[1] += pend * pend; var_p[2] += pend * pend;
+
+	const float eph = sqrtf(math::max(var_p[0], var_p[1]));
+	const float epv = sqrtf(var_p[2]);
+	const float evh = sqrtf(math::max(var_v[0], var_v[1]));
+	const float evv = sqrtf(var_v[2]);
+
+	apnt_ins_nav_s n{};
+	n.timestamp = now;
+	n.timestamp_sample = ts_sample;
+	n.valid = valid;
+	n.aided = aided;
+	n.reset_counter = static_cast<uint8_t>(_n_resets);
+
+	for (int i = 0; i < 3; i++) {
+		n.position_ecef[i] = p(i);
+		n.velocity_ecef[i] = static_cast<float>(_out.velocity()(i));
+		n.velocity_vcll[i] = static_cast<float>(v.vel_ned(i));
+		n.position_ltp[i] = static_cast<float>(p_ltp(i));
+		n.velocity_ltp[i] = static_cast<float>(v_ltp(i));
+		n.angular_velocity[i] = static_cast<float>(_out.angularVelocity()(i));
+		n.acceleration_ecef[i] = static_cast<float>(_out.acceleration()(i));
+	}
+
+	q_ecef.copyTo(n.q_ecef);
+	q_vcll.copyTo(n.q_vcll);
+	q_ltp.copyTo(n.q_ltp);
+	n.latitude_deg = math::degrees(v.lat);
+	n.longitude_deg = math::degrees(v.lon);
+	n.altitude_ellipsoid = static_cast<float>(v.alt);
+	n.ltp_origin_latitude_deg = math::degrees(_ltp.lat);
+	n.ltp_origin_longitude_deg = math::degrees(_ltp.lon);
+	n.ltp_origin_altitude_ellipsoid = static_cast<float>(_ltp.alt);
+	n.position_sigma_ecef = sqrtf((_core.sigma(IDX_P) * _core.sigma(IDX_P) + _core.sigma(IDX_P + 1) * _core.sigma(IDX_P + 1)
+				       + _core.sigma(IDX_P + 2) * _core.sigma(IDX_P + 2)) / 3.f);
+	n.pending_position = pend;
+	n.pending_attitude = _out.pendingAttitude();
+	_nav_pub.publish(n);
+
+	// PX4-convention outputs: position in the azimuthal-equidistant local frame of EKF2, NED velocity and attitude at the vehicle
+	float x = 0.f, y = 0.f;
+	_map.project(math::degrees(v.lat), math::degrees(v.lon), x, y);
+	const float z = -static_cast<float>(v.alt - _ltp.alt);
+	const float heading = matrix::Eulerf(q_vcll).psi();
+
+	vehicle_odometry_s o{};
+	o.timestamp = now;
+	o.timestamp_sample = ts_sample;
+	o.pose_frame = vehicle_odometry_s::POSE_FRAME_NED;
+	o.velocity_frame = vehicle_odometry_s::VELOCITY_FRAME_NED;
+	o.position[0] = x; o.position[1] = y; o.position[2] = z;
+	q_vcll.copyTo(o.q);
+
+	for (int i = 0; i < 3; i++) {
+		o.velocity[i] = static_cast<float>(v.vel_ned(i));
+		o.angular_velocity[i] = static_cast<float>(_out.angularVelocity()(i));
+		o.position_variance[i] = var_p[i];
+		o.velocity_variance[i] = var_v[i];
+		o.orientation_variance[i] = var_a[i] + _out.pendingAttitude() * _out.pendingAttitude();
+	}
+
+	o.reset_counter = static_cast<uint8_t>(_n_resets);
+	_odom_pub.publish(o);
+
+	vehicle_attitude_s a{};
+	a.timestamp = now;
+	a.timestamp_sample = ts_sample;
+	q_vcll.copyTo(a.q);
+	a.quat_reset_counter = static_cast<uint8_t>(_n_resets);
+	_att_pub.publish(a);
+
+	vehicle_local_position_s l{};
+	l.timestamp = now;
+	l.timestamp_sample = ts_sample;
+	l.xy_valid = l.z_valid = l.v_xy_valid = l.v_z_valid = valid;
+	l.x = x; l.y = y; l.z = z;
+	l.vx = static_cast<float>(v.vel_ned(0)); l.vy = static_cast<float>(v.vel_ned(1)); l.vz = static_cast<float>(v.vel_ned(2));
+	l.ax = static_cast<float>(a_ned(0)); l.ay = static_cast<float>(a_ned(1)); l.az = static_cast<float>(a_ned(2));
+	l.heading = heading;
+	l.heading_var = var_a[2];
+	l.unaided_heading = NAN;
+	l.xy_global = l.z_global = true;
+	l.ref_timestamp = _ref_timestamp;
+	l.ref_lat = math::degrees(_ltp.lat);
+	l.ref_lon = math::degrees(_ltp.lon);
+	l.ref_alt = static_cast<float>(_ltp.alt - _msl_offset);
+	l.dist_bottom_valid = false;
+	l.eph = eph; l.epv = epv; l.evh = evh; l.evv = evv;
+	l.dead_reckoning = valid && !aided;
+	l.vxy_max = INFINITY; l.vz_max = INFINITY; l.hagl_min = INFINITY; l.hagl_max_z = INFINITY; l.hagl_max_xy = INFINITY;
+	l.xy_reset_counter = l.z_reset_counter = l.vxy_reset_counter = l.vz_reset_counter = l.heading_reset_counter =
+			static_cast<uint8_t>(_n_resets);
+	_lpos_pub.publish(l);
+
+	vehicle_global_position_s g{};
+	g.timestamp = now;
+	g.timestamp_sample = ts_sample;
+	g.lat = math::degrees(v.lat);
+	g.lon = math::degrees(v.lon);
+	g.alt = static_cast<float>(v.alt - _msl_offset);
+	g.alt_ellipsoid = static_cast<float>(v.alt);
+	g.eph = eph; g.epv = epv;
+	g.lat_lon_valid = g.alt_valid = valid;
+	g.lat_lon_reset_counter = g.alt_reset_counter = static_cast<uint8_t>(_n_resets);
+	g.dead_reckoning = valid && !aided;
+	_gpos_pub.publish(g);
+}
+
+void ApntIns::rotatedVariance(int idx, const Mat3 &R, float out[3]) const
+{
+	// diag(R^T P R) for the 3x3 block of the covariance starting at idx
+	for (int i = 0; i < 3; i++) {
+		double s = 0.0;
+
+		for (int j = 0; j < 3; j++) {
+			for (int k = 0; k < 3; k++) {
+				s += R(j, i) * static_cast<double>(_core.covariance()(idx + j, idx + k)) * R(k, i);
+			}
+		}
+
+		out[i] = static_cast<float>(math::max(s, 0.0));
+	}
+}
+
+matrix::Quatf ApntIns::toQuatf(const Mat3 &R)
+{
+	matrix::Dcmf D;
+
+	for (int i = 0; i < 3; i++) {
+		for (int j = 0; j < 3; j++) { D(i, j) = static_cast<float>(R(i, j)); }
+	}
+
+	return matrix::Quatf(D);
+}
 void ApntIns::handleSvi(const iridium_apnt_svi_s &svi, hrt_abstime now)
 {
 	// state 1 and 2 are initializing and pending; 0 (n/a) is what the receiver logs showed for every usable burst
@@ -440,14 +629,19 @@ int ApntIns::print_usage(const char *reason)
 		R"DESCR_STR(
 ### Description
 ECEF INS error-state EKF (18 states) aided by Iridium APNT range rate and pseudorange and by baro height. Runs next to
-EKF2 and is not used by any controller. It is initialized from EKF2 (position, velocity, attitude, sensor bias) and
+EKF2 and no controller uses its outputs. It is initialized from EKF2 (position, velocity, attitude, sensor bias) and
 then runs on the same IMU without GNSS.
 
 Delayed Iridium measurements are fused with a no-buffer forward approximation: the state is back-propagated over the
 measured delay, the innovation is formed there, and the update is mapped to the current state with the first-order
 transition and a noise term for the process noise over the delay.
 
-Publishes apnt_ins_state and apnt_ins_aid_source.
+The output predictor propagates a second copy of the state with the same IMU increments and tracks it toward the filter
+state with time constants and rate limits, so the output has no steps at Iridium updates. It is published at the IMU rate
+as apnt_ins_odometry, apnt_ins_local_position, apnt_ins_global_position and apnt_ins_attitude (EKF2 message types) and as
+apnt_ins_nav (ECEF, vehicle-carried local level and local tangent plane).
+
+Publishes apnt_ins_state, apnt_ins_aid_source and the outputs above.
 )DESCR_STR");
 
 	PRINT_MODULE_USAGE_NAME("apnt_ins", "estimator");

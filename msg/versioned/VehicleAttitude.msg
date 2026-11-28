@@ -13,3 +13,4 @@ uint8 quat_reset_counter        # Quaternion reset counter
 
 # TOPICS vehicle_attitude vehicle_attitude_groundtruth external_ins_attitude
 # TOPICS estimator_attitude
+# TOPICS apnt_ins_attitude

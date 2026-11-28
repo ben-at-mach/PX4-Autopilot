@@ -256,6 +256,8 @@ void LoggedTopics::add_default_topics()
 	add_optional_topic("iridium_apnt_response");
 	add_optional_topic("apnt_ins_state", 100);
 	add_optional_topic("apnt_ins_aid_source");
+	add_optional_topic("apnt_ins_nav", 20);
+	add_optional_topic("apnt_ins_odometry", 20);
 	add_optional_topic_multi("sensor_gyro", 1000, 4);
 	add_topic_multi("sensor_mag", 1000, 4);
 	add_topic_multi("sensor_optical_flow", 1000, 2);
