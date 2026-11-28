@@ -144,6 +144,7 @@ private:
 
 	// $GSSSV group assembly
 	iridium_apnt_skyview_s _skyview{};
+	iridium_apnt_sentence_s _raw{};
 	int _skyview_next_index{0};
 
 	// The one command waiting for its $GSRSP

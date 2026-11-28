@@ -254,21 +254,23 @@ void IridiumApnt::handle_line(char *line, size_t len)
 {
 	const hrt_abstime now = hrt_absolute_time();
 
-	iridium_apnt_sentence_s raw{};
+	const bool raw_pub = _param_raw_pub.get();
 
-	if (_param_raw_pub.get()) {
-		raw.timestamp = now;
-		raw.device_id = _device_id;
-		raw.len = math::min(len, sizeof(raw.data));
-		memcpy(raw.data, line, raw.len);
+	// Kept as a member: the message is over 200 bytes and the serial work queue stack is small
+	if (raw_pub) {
+		_raw = {};
+		_raw.timestamp = now;
+		_raw.device_id = _device_id;
+		_raw.len = math::min(len, sizeof(_raw.data));
+		memcpy(_raw.data, line, _raw.len);
 	}
 
 	Sentence s;
 	const bool framed = parse(line, s);
 
-	if (_param_raw_pub.get()) {
-		raw.checksum_ok = framed && s.checksum_ok;
-		_sentence_pub.publish(raw);
+	if (raw_pub) {
+		_raw.checksum_ok = framed && s.checksum_ok;
+		_sentence_pub.publish(_raw);
 	}
 
 	if (!framed || !s.checksum_ok) {
