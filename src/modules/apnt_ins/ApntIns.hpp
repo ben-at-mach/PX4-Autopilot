@@ -34,6 +34,7 @@
 #pragma once
 
 #include "apnt_ins_core.hpp"
+#include "apnt_ins_init.hpp"
 #include "apnt_ins_output.hpp"
 
 #include <drivers/drv_hrt.h>
@@ -47,7 +48,11 @@
 #include <uORB/Subscription.hpp>
 #include <uORB/SubscriptionCallback.hpp>
 #include <uORB/topics/apnt_ins_aid_source.h>
+#include <px4_platform_common/atomic.h>
 #include <uORB/topics/apnt_ins_nav.h>
+#include <uORB/topics/iridium_apnt_position.h>
+#include <uORB/topics/iridium_apnt_velocity.h>
+#include <uORB/topics/vehicle_magnetometer.h>
 #include <uORB/topics/apnt_ins_state.h>
 #include <uORB/topics/vehicle_odometry.h>
 #include <uORB/topics/estimator_sensor_bias.h>
@@ -78,12 +83,24 @@ public:
 	void start() { ScheduleNow(); }
 	void requestReset() { _reset_requested = true; }
 
+	struct ManualInit {
+		bool pos{false}, vel{false}, hdg{false};
+		double lat{0}, lon{0}, alt{0};   // [deg] [deg] [m, ellipsoid]
+		double heading{0};               // [deg] true
+		double vned[3] {};               // [m/s]
+	};
+
+	void requestInit(const ManualInit &m) { _manual_req = m; _manual_pending.store(true); }
+
 private:
 	static constexpr int MAX_IMU = 4;
 	static constexpr hrt_abstime STATE_PUBLISH_INTERVAL = 100_ms;
 	static constexpr hrt_abstime BARO_INTERVAL = 1_s;
 	static constexpr hrt_abstime INIT_INPUT_MAX_AGE = 1_s;
 	static constexpr hrt_abstime AIDED_TIMEOUT = 10_s;
+	static constexpr hrt_abstime INIT_APNT_MAX_AGE = 5_s;
+	static constexpr double MAG_STRENGTH_TOL = 0.4;   // allowed fraction of the model field strength
+	enum { INIT_EKF2 = 0, INIT_SECONDARY = 1, INIT_MANUAL = 2 };
 	// Allowed drift of the GPS-time to FMU-time offset between two latency minima (100 ppm)
 	static constexpr double LATENCY_FLOOR_CREEP = 1e-4;
 
@@ -97,11 +114,20 @@ private:
 	void handleBaro(hrt_abstime now);
 	void publishAid(const apnt_ins::UpdateResult &res, uint8_t source, int32_t sv_id, float delay, hrt_abstime ts_sample);
 	void publishState(hrt_abstime ts_sample);
+	bool initWait(const char *reason);
 	void publishOutputs(hrt_abstime ts_sample);
 	void rotatedVariance(int idx, const apnt_ins::Mat3 &R, float out[3]) const;
 	static matrix::Quatf toQuatf(const apnt_ins::Mat3 &R);
 
 	apnt_ins::Core _core;
+	apnt_ins::Aligner _align;
+	ManualInit _manual{};
+	ManualInit _manual_req{};
+	px4::atomic_bool _manual_pending{false};
+	const char *_init_wait{nullptr};
+	hrt_abstime _last_init_msg{0};
+	uint8_t _init_pos_used{0};
+	uint8_t _init_att_used{0};
 	apnt_ins::OutputPredictor _out;
 	apnt_ins::Ltp _ltp;
 	MapProjection _map;
@@ -120,6 +146,9 @@ private:
 	uORB::Subscription _global_position_sub{ORB_ID(vehicle_global_position)};
 	uORB::Subscription _local_position_sub{ORB_ID(vehicle_local_position)};
 	uORB::Subscription _sensor_bias_sub{ORB_ID(estimator_sensor_bias)};
+	uORB::Subscription _apnt_pos_sub{ORB_ID(iridium_apnt_position)};
+	uORB::Subscription _apnt_vel_sub{ORB_ID(iridium_apnt_velocity)};
+	uORB::Subscription _mag_sub{ORB_ID(vehicle_magnetometer)};
 
 	uORB::Publication<apnt_ins_state_s> _state_pub{ORB_ID(apnt_ins_state)};
 	uORB::Publication<apnt_ins_aid_source_s> _aid_pub{ORB_ID(apnt_ins_aid_source)};
@@ -167,6 +196,12 @@ private:
 		(ParamFloat<px4::params::APNT_D0>) _param_d0,
 		(ParamFloat<px4::params::APNT_DLY_MIN>) _param_dly_min,
 		(ParamFloat<px4::params::APNT_DLY_MAX>) _param_dly_max,
+		(ParamInt<px4::params::APNT_INIT_POS>) _param_init_pos,
+		(ParamInt<px4::params::APNT_INIT_HDG>) _param_init_hdg,
+		(ParamInt<px4::params::APNT_INIT_PFOM>) _param_init_pfom,
+		(ParamFloat<px4::params::APNT_INIT_T>) _param_init_t,
+		(ParamFloat<px4::params::APNT_INIT_PSIG>) _param_init_psig,
+		(ParamFloat<px4::params::APNT_INIT_HSIG>) _param_init_hsig,
 		(ParamInt<px4::params::APNT_OUT_RATE>) _param_out_rate,
 		(ParamFloat<px4::params::APNT_OUT_TAU_P>) _param_out_tau_p,
 		(ParamFloat<px4::params::APNT_OUT_TAU_V>) _param_out_tau_v,

@@ -100,6 +100,7 @@ These are starting points, not tested values.
 
 ## 7. Open items
 
+- Initialization comes first: exercise every source (EKF2, Iridium position and velocity, command line, magnetometer heading) in SITL and on the bench before any loop closure. Check the stationary-alignment limits against real vibration on each airframe and the magnetometer check near motors and wiring. Initialization at rest is covered; an in-flight start still needs EKF2 attitude.
 - Fill reset deltas (4) and decide the source-switching path (3.6).
 - Move the work item to an INS work queue and measure (3.2).
 - Iridium simulator for SITL (phase 2). It needs the satellite geometry from the dippy tools.

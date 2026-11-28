@@ -244,3 +244,63 @@ parameters:
           min: 0.005
           max: 2
           default: 0.1
+        APNT_INIT_POS:
+          description:
+            short: Initial position and velocity source
+            long: |
+              EKF2 needs a valid GNSS-based solution. Iridium takes iridium_apnt_position (figure of merit up to APNT_INIT_PFOM)
+              and iridium_apnt_velocity. With the Iridium source and no usable velocity message, the velocity comes from EKF2 if
+              valid, or is zero if the alignment window shows the vehicle at rest. The command apnt_ins init overrides this once.
+          type: enum
+          values:
+            0: EKF2
+            1: Iridium APNT
+          default: 0
+        APNT_INIT_HDG:
+          description:
+            short: Initial attitude source
+            long: |
+              EKF2 takes the full attitude and the IMU bias from EKF2. Magnetometer levels the vehicle from the accelerometer and
+              takes the heading from the calibrated magnetometer with the world magnetic model declination. It needs a stationary
+              vehicle for APNT_INIT_T seconds and a field strength within 40 % of the model.
+          type: enum
+          values:
+            0: EKF2
+            1: Magnetometer
+          default: 0
+        APNT_INIT_PFOM:
+          description:
+            short: Largest Iridium position figure of merit for initialization
+            long: 1 is best (under 25 m RMS), 9 is 5 km or worse.
+          type: int32
+          min: 1
+          max: 9
+          default: 4
+        APNT_INIT_T:
+          description:
+            short: Alignment window
+            long: Time the vehicle must stay at rest for the accelerometer, gyro and magnetometer alignment.
+          type: float
+          unit: s
+          decimal: 1
+          min: 0.5
+          max: 30
+          default: 2
+        APNT_INIT_PSIG:
+          description:
+            short: Position uncertainty for a position given on the command line
+          type: float
+          unit: m
+          decimal: 1
+          min: 1
+          max: 1000
+          default: 20
+        APNT_INIT_HSIG:
+          description:
+            short: Attitude uncertainty after a magnetometer or manual heading
+          type: float
+          unit: deg
+          decimal: 1
+          min: 0.5
+          max: 45
+          default: 5

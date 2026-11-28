@@ -33,6 +33,33 @@ Delays below 1 ms are applied without compensation. Baro is applied at arrival.
 
 `time_of_validity_us` is GPS time and has no known relation to the FMU clock, and PPS is not used. The module tracks the smallest observed (reception - validity), creeping up at 100 ppm so it follows clock drift, and takes delay = (latency - floor) + `APNT_DLY_MIN` + queue age. `APNT_DLY_MIN` (0.12 s) is the median-to-p5 latency measured on the Jetson serial path; it is not measured on the CANnode path. Measurements with delay above `APNT_DLY_MAX` are dropped.
 
+## Initialization
+
+The filter starts from three groups of values, each with its own source.
+
+| What | Source | Select with |
+|---|---|---|
+| Position (and velocity) | EKF2 (default); Iridium `iridium_apnt_position` + `iridium_apnt_velocity`; command line | `APNT_INIT_POS` 0 / 1; `apnt_ins init -l -o -a [-n -e -d]` |
+| Attitude, gyro bias | EKF2 (default); accelerometer level + calibrated magnetometer heading; accelerometer level + command line heading | `APNT_INIT_HDG` 0 / 1; `apnt_ins init -y` |
+| Baro bias, local origin | baro height; the local origin follows EKF2 when it has one, else it is the initial position | none |
+
+`apnt_ins init -l 47.397 -o 8.545 -a 488.0 -y 90` re-initializes once with a surveyed position (ellipsoid height) and a true
+heading, velocity zero unless `-n -e -d` are given. Options not given use the parameter sources. `apnt_ins reset` re-initializes
+from the parameter sources.
+
+Without EKF2 attitude the vehicle must be at rest for `APNT_INIT_T` seconds (gyro mean under 0.1 rad/s, gyro and accel noise
+under 0.05 rad/s and 0.5 m/s^2, accel norm within 1 m/s^2 of g). Roll and pitch come from the mean specific force, the gyro
+bias from the mean gyro minus earth rate, the accel bias starts at zero. Magnetic heading is tilt-compensated and corrected with
+the world magnetic model declination. It is rejected if the field strength differs from the model by more than 40 %.
+
+Iridium position needs a fix with `pfom` at most `APNT_INIT_PFOM`, younger than 5 s. The initial position sigma is the larger of 20 m
+and the reported covariance. The fix is advanced by velocity over its age. Velocity comes from a usable `iridium_apnt_velocity`,
+else from EKF2 if valid, else zero if the alignment window shows the vehicle at rest. With no source the module waits and logs the
+reason (also in `apnt_ins status`). `init_position_source` and `init_attitude_source` in `apnt_ins_state` record what was used.
+
+Heading and the Iridium position are the weak points for an airborne start: a magnetometer or command line heading needs a stationary
+vehicle, so for an in-flight start keep the EKF2 attitude.
+
 ## Outputs
 
 `apnt_ins_state` and `apnt_ins_aid_source` describe the filter. The output predictor is a second copy of the state that

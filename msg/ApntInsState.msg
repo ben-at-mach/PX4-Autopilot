@@ -37,3 +37,6 @@ uint32 n_pr_fused               # [-] Pseudorange measurements fused
 uint32 n_pr_rejected            # [-] Rejected by the innovation gate
 uint32 n_dropped                # [-] Dropped before fusion (unusable, too late or not finite)
 uint32 n_resets                 # [-] Filter initializations since start
+
+uint8 init_position_source        # Source of the last initialization position and velocity: 0 EKF2, 1 Iridium APNT, 2 command line
+uint8 init_attitude_source        # Source of the last initialization attitude: 0 EKF2, 1 accelerometer and magnetometer, 2 accelerometer and command line heading

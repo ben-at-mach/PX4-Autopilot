@@ -43,6 +43,7 @@ px4_add_module(
 	DEPENDS
 		px4_work_queue
 		mathlib
+		world_magnetic_model
 )
 
 px4_add_unit_gtest(SRC apnt_ins_test.cpp)

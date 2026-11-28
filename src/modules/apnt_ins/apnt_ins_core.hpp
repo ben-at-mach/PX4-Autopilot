@@ -240,15 +240,18 @@ public:
 	const Config &config() const { return _cfg; }
 
 	void init(const Vec3 &pos, const Vec3 &vel, const Mat3 &R_eb, const Vec3 &bg, const Vec3 &ba, double clock_drift,
-		  double baro_bias)
+		  double baro_bias, float p0 = -1.f, float v0 = -1.f, float att0 = -1.f)
 	{
 		_pos = pos; _vel = vel; _R = R_eb; _bg = bg; _ba = ba; _d = clock_drift; _hb = baro_bias;
 		_cb = 0.0; _cb_ref = 0.0; _cb_set = false;
 		_acc = Vec3(); _fe = Vec3();
 		_acc_dt = 0.f; _f_dt = Vec3();
 		_P.setZero();
-		const float s[N_STATES] = {_cfg.p0, _cfg.p0, _cfg.p0, _cfg.v0, _cfg.v0, _cfg.v0,
-					   _cfg.att0, _cfg.att0, _cfg.att0, _cfg.bg0, _cfg.bg0, _cfg.bg0,
+		p0 = p0 > 0.f ? p0 : _cfg.p0;
+		v0 = v0 > 0.f ? v0 : _cfg.v0;
+		att0 = att0 > 0.f ? att0 : _cfg.att0;
+		const float s[N_STATES] = {p0, p0, p0, v0, v0, v0,
+					   att0, att0, att0, _cfg.bg0, _cfg.bg0, _cfg.bg0,
 					   _cfg.ba0, _cfg.ba0, _cfg.ba0, _cfg.d0, _cfg.hb0, _cfg.cb0
 					  };
 

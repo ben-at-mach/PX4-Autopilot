@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "apnt_ins_core.hpp"
+#include "apnt_ins_init.hpp"
 #include "apnt_ins_output.hpp"
 
 using namespace apnt_ins;
@@ -417,4 +418,48 @@ TEST(ApntInsFrames, VcllAndLtp)
 	const Mat3 R_ltp = ltp.attitude(rotNedToEcef(LAT + dlat, LON));
 	EXPECT_NEAR(vv.R_nb(0, 0), 1.0, 1e-9);
 	EXPECT_GT(std::acos(std::min(1.0, 0.5 * (R_ltp(0, 0) + R_ltp(1, 1) + R_ltp(2, 2) - 1.0))), 0.01); // LTP and VCLL attitudes differ
+}
+
+TEST(ApntInsInit, StationaryAlignmentRecoversAttitudeAndBias)
+{
+	const double lat = LAT, lon = LON, roll = 0.2, pitch = -0.1, yaw_true = 2.0, decl = 0.12;
+	const Mat3 R_nb = rotFromEuler(roll, pitch, yaw_true);
+	const Mat3 R_en = rotNedToEcef(lat, lon);
+	const Mat3 R_eb = R_en * R_nb;
+	const Vec3 bg(2e-3, -1e-3, 3e-3);
+	const Vec3 f_b = R_nb.T() * Vec3(0, 0, -9.80665);
+	const Vec3 w_b = R_eb.T() * earthRate() + bg;
+	// field in NED: horizontal component points to magnetic north, which is declination east of true north
+	const Vec3 m_ned(0.2 * std::cos(decl), 0.2 * std::sin(decl), 0.4);
+	const Vec3 m_b = R_nb.T() * m_ned;
+
+	Aligner al;
+
+	for (int i = 0; i < 400; i++) {
+		al.addImu(w_b * 0.005, f_b * 0.005, 0.005);
+		al.addMag(m_b);
+	}
+
+	EXPECT_EQ(static_cast<int>(al.status(1.0)), static_cast<int>(Aligner::Status::Ready));
+	double r, p;
+	al.rollPitch(r, p);
+	EXPECT_NEAR(r, roll, 1e-9);
+	EXPECT_NEAR(p, pitch, 1e-9);
+	EXPECT_NEAR(al.magneticHeading(r, p) + decl, yaw_true, 1e-9);
+	EXPECT_LT((al.gyroBias(R_eb) - bg).norm(), 1e-12);
+}
+
+TEST(ApntInsInit, MotionIsNotStationary)
+{
+	Aligner al;
+
+	for (int i = 0; i < 400; i++) {
+		const double s = std::sin(i * 0.05);
+		al.addImu(Vec3(0.5 * s, 0, 0) * 0.005, Vec3(0.0, 2.0 * s, -9.8) * 0.005, 0.005);
+	}
+
+	EXPECT_EQ(static_cast<int>(al.status(1.0)), static_cast<int>(Aligner::Status::NotStationary));
+	Aligner early;
+	early.addImu(Vec3(), Vec3(0, 0, -9.8) * 0.005, 0.005);
+	EXPECT_EQ(static_cast<int>(early.status(1.0)), static_cast<int>(Aligner::Status::Collecting));
 }

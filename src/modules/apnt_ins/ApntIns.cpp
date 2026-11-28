@@ -34,6 +34,8 @@
 #include "ApntIns.hpp"
 
 #include <lib/mathlib/mathlib.h>
+#include <lib/world_magnetic_model/geo_mag_declination.h>
+#include <px4_platform_common/getopt.h>
 #include <matrix/math.hpp>
 
 using namespace apnt_ins;
@@ -85,6 +87,61 @@ int ApntIns::custom_command(int argc, char *argv[])
 		}
 
 		obj->requestReset();
+		return 0;
+	}
+
+	if (argc >= 1 && strcmp(argv[0], "init") == 0) {
+		ApntIns *obj = get_instance<ApntIns>(desc);
+
+		if (!obj) {
+			PX4_ERR("not running");
+			return 1;
+		}
+
+		ManualInit m;
+		bool has_lat = false, has_lon = false, has_alt = false;
+		int nvel = 0;
+		int myoptind = 1;
+		int ch;
+		const char *myoptarg = nullptr;
+
+		while ((ch = px4_getopt(argc, argv, "l:o:a:y:n:e:d:", &myoptind, &myoptarg)) != EOF) {
+			const double val = strtod(myoptarg, nullptr);
+
+			switch (ch) {
+			case 'l': m.lat = val; has_lat = true; break;
+
+			case 'o': m.lon = val; has_lon = true; break;
+
+			case 'a': m.alt = val; has_alt = true; break;
+
+			case 'y': m.heading = val; m.hdg = true; break;
+
+			case 'n': m.vned[0] = val; nvel |= 1; break;
+
+			case 'e': m.vned[1] = val; nvel |= 2; break;
+
+			case 'd': m.vned[2] = val; nvel |= 4; break;
+
+			default: return print_usage("unknown option");
+			}
+		}
+
+		if ((has_lat || has_lon || has_alt) && !(has_lat && has_lon && has_alt)) {
+			return print_usage("-l, -o and -a go together");
+		}
+
+		if (has_lat && (fabs(m.lat) > 90.0 || fabs(m.lon) > 180.0)) {
+			return print_usage("latitude or longitude out of range");
+		}
+
+		if (nvel != 0 && nvel != 7) {
+			return print_usage("-n, -e and -d go together");
+		}
+
+		m.pos = has_lat;
+		m.vel = nvel == 7;
+		obj->requestInit(m);
 		return 0;
 	}
 
@@ -193,82 +250,237 @@ void ApntIns::Run()
 	}
 }
 
+bool ApntIns::initWait(const char *reason)
+{
+	const hrt_abstime now = hrt_absolute_time();
+
+	if (reason != _init_wait || now - _last_init_msg > 10_s) {
+		PX4_INFO("waiting to initialize: %s", reason);
+		_last_init_msg = now;
+	}
+
+	_init_wait = reason;
+	return false;
+}
+
 bool ApntIns::tryInit()
 {
 	const hrt_abstime now = hrt_absolute_time();
+	vehicle_air_data_s air;
+
+	if (!_air_data_sub.copy(&air) || now - air.timestamp > INIT_INPUT_MAX_AGE || !PX4_ISFINITE(air.baro_alt_meter)) {
+		return initWait("baro");
+	}
+
+	const int pos_src = _manual.pos ? INIT_MANUAL : (_param_init_pos.get() == 1 ? INIT_SECONDARY : INIT_EKF2);
+	const int att_src = _manual.hdg ? INIT_MANUAL : (_param_init_hdg.get() == 1 ? INIT_SECONDARY : INIT_EKF2);
+
 	vehicle_attitude_s att;
 	vehicle_global_position_s gpos;
 	vehicle_local_position_s lpos;
-	vehicle_air_data_s air;
+	const bool have_att = _attitude_sub.copy(&att) && now - att.timestamp <= INIT_INPUT_MAX_AGE;
+	const bool have_gpos = _global_position_sub.copy(&gpos) && now - gpos.timestamp <= INIT_INPUT_MAX_AGE && gpos.lat_lon_valid
+			       && gpos.alt_valid && !gpos.dead_reckoning && PX4_ISFINITE(gpos.alt_ellipsoid);
+	const bool have_lpos = _local_position_sub.copy(&lpos) && now - lpos.timestamp <= INIT_INPUT_MAX_AGE && lpos.v_xy_valid
+			       && lpos.v_z_valid;
 
-	if (!_attitude_sub.copy(&att) || !_global_position_sub.copy(&gpos) || !_local_position_sub.copy(&lpos)
-	    || !_air_data_sub.copy(&air)) {
-		return false;
+	// position
+	double lat_deg = 0.0, lon_deg = 0.0, alt = 0.0;
+	float sig_p = _core.config().p0;
+	int pos_used = pos_src;
+	hrt_abstime pos_time = now;
+	iridium_apnt_position_s ipos{};
+
+	if (pos_src == INIT_MANUAL) {
+		lat_deg = _manual.lat; lon_deg = _manual.lon; alt = _manual.alt;
+		sig_p = math::max(sig_p, _param_init_psig.get());
+
+	} else if (pos_src == INIT_SECONDARY) {
+		const bool ok = _apnt_pos_sub.copy(&ipos) && now - ipos.timestamp <= INIT_APNT_MAX_AGE && ipos.gps_time_us != 0
+				&& std::isfinite(ipos.latitude) && std::isfinite(ipos.longitude) && std::isfinite(ipos.altitude_ellipsoid)
+				&& ipos.pfom >= 1 && ipos.pfom <= _param_init_pfom.get();
+
+		if (!ok) { return initWait("Iridium position"); }
+
+		lat_deg = ipos.latitude; lon_deg = ipos.longitude; alt = ipos.altitude_ellipsoid;
+		pos_time = ipos.timestamp;
+		float v = 0.f;
+
+		for (int i : {0, 4, 8}) { if (PX4_ISFINITE(ipos.covariance[i])) { v = math::max(v, ipos.covariance[i]); } }
+
+		sig_p = math::max(sig_p, sqrtf(v));
+
+	} else {
+		if (!have_gpos) { return initWait("EKF2 position"); }
+
+		lat_deg = gpos.lat; lon_deg = gpos.lon; alt = gpos.alt_ellipsoid;
 	}
 
-	if (now - att.timestamp > INIT_INPUT_MAX_AGE || now - gpos.timestamp > INIT_INPUT_MAX_AGE
-	    || now - lpos.timestamp > INIT_INPUT_MAX_AGE || now - air.timestamp > INIT_INPUT_MAX_AGE) {
-		return false;
-	}
-
-	if (!gpos.lat_lon_valid || !gpos.alt_valid || gpos.dead_reckoning || !lpos.v_xy_valid || !lpos.v_z_valid
-	    || !PX4_ISFINITE(air.baro_alt_meter) || !PX4_ISFINITE(gpos.alt_ellipsoid)) {
-		return false;
-	}
-
-	const double lat = math::radians(gpos.lat);
-	const double lon = math::radians(gpos.lon);
-	const Vec3 pos = geodeticToEcef(lat, lon, static_cast<double>(gpos.alt_ellipsoid));
+	const double lat = math::radians(lat_deg);
+	const double lon = math::radians(lon_deg);
 	const Mat3 R_en = rotNedToEcef(lat, lon);
-	const Vec3 v_ned(lpos.vx, lpos.vy, lpos.vz);
-	const matrix::Dcmf R_nb_f{matrix::Quatf(att.q)};
+
+	// velocity in NED
+	Vec3 v_ned;
+	float sig_v = _core.config().v0;
+	const Aligner::Status align = _align.status(_param_init_t.get());
+	iridium_apnt_velocity_s ivel{};
+
+	if (_manual.vel) {
+		v_ned = Vec3(_manual.vned[0], _manual.vned[1], _manual.vned[2]);
+
+	} else if (pos_src == INIT_SECONDARY && _apnt_vel_sub.copy(&ivel) && now - ivel.timestamp <= INIT_APNT_MAX_AGE
+		   && ivel.state == iridium_apnt_velocity_s::STATE_USABLE && PX4_ISFINITE(ivel.velocity_enu[0])
+		   && PX4_ISFINITE(ivel.velocity_enu[1]) && PX4_ISFINITE(ivel.velocity_enu[2])) {
+		v_ned = Vec3(ivel.velocity_enu[1], ivel.velocity_enu[0], -ivel.velocity_enu[2]);
+		float v = 0.f;
+
+		for (int i : {0, 4, 8}) { if (PX4_ISFINITE(ivel.covariance[i])) { v = math::max(v, ivel.covariance[i]); } }
+
+		sig_v = math::max(sig_v, sqrtf(v));
+
+	} else if (have_lpos) {
+		v_ned = Vec3(lpos.vx, lpos.vy, lpos.vz);
+
+	} else if (align == Aligner::Status::Ready) {
+		v_ned = Vec3(); // at rest was verified by the alignment window
+
+	} else {
+		return initWait("velocity (no source, vehicle not verified at rest)");
+	}
+
+	// attitude, gyro and accel bias
 	Mat3 R_nb;
-
-	for (int i = 0; i < 3; i++) {
-		for (int j = 0; j < 3; j++) { R_nb(i, j) = R_nb_f(i, j); }
-	}
-
 	Vec3 bg, ba;
-	estimator_sensor_bias_s bias;
+	float sig_att = _core.config().att0;
 
-	if (_sensor_bias_sub.copy(&bias)) {
-		if (bias.gyro_bias_valid && bias.gyro_device_id == _gyro_device_id) {
-			bg = Vec3(bias.gyro_bias[0], bias.gyro_bias[1], bias.gyro_bias[2]);
+	if (att_src == INIT_EKF2) {
+		if (!have_att) { return initWait("EKF2 attitude"); }
+
+		const matrix::Dcmf R_nb_f{matrix::Quatf(att.q)};
+
+		for (int i = 0; i < 3; i++) {
+			for (int j = 0; j < 3; j++) { R_nb(i, j) = R_nb_f(i, j); }
 		}
 
-		if (bias.accel_bias_valid && bias.accel_device_id == _accel_device_id) {
-			ba = Vec3(bias.accel_bias[0], bias.accel_bias[1], bias.accel_bias[2]);
+		estimator_sensor_bias_s bias;
+
+		if (_sensor_bias_sub.copy(&bias)) {
+			if (bias.gyro_bias_valid && bias.gyro_device_id == _gyro_device_id) {
+				bg = Vec3(bias.gyro_bias[0], bias.gyro_bias[1], bias.gyro_bias[2]);
+			}
+
+			if (bias.accel_bias_valid && bias.accel_device_id == _accel_device_id) {
+				ba = Vec3(bias.accel_bias[0], bias.accel_bias[1], bias.accel_bias[2]);
+			}
 		}
+
+	} else {
+		if (align == Aligner::Status::Collecting) { return initWait("alignment (hold still)"); }
+
+		if (align == Aligner::Status::NotStationary) {
+			_align.reset();
+			return initWait("vehicle moved during alignment");
+		}
+
+		double roll, pitch, yaw;
+		_align.rollPitch(roll, pitch);
+
+		if (att_src == INIT_MANUAL) {
+			yaw = math::radians(_manual.heading);
+
+		} else {
+			const Vec3 m = _align.meanMag();
+			const float expected = get_mag_strength_gauss(lat_deg, lon_deg);
+
+			if (_align.magSamples() < 10 || !(expected > 0.f) || fabs(m.norm() - expected) > MAG_STRENGTH_TOL * expected) {
+				_align.reset();
+				return initWait("magnetometer (no data or field strength off)");
+			}
+
+			yaw = _align.magneticHeading(roll, pitch) + math::radians(get_mag_declination_degrees(lat_deg, lon_deg));
+		}
+
+		R_nb = rotFromEuler(roll, pitch, yaw);
+		bg = _align.gyroBias(R_en * R_nb);
+		sig_att = math::max(sig_att, math::radians(_param_init_hsig.get()));
 	}
+
+	Vec3 pos = geodeticToEcef(lat, lon, alt);
+	const Vec3 v_ecef = R_en * v_ned;
+	pos = pos + v_ecef * (static_cast<double>(now - pos_time) * 1e-6); // the position fix is that old
 
 	// baro bias absorbs the MSL-to-ellipsoid offset and any baro error
-	_core.init(pos, R_en * v_ned, R_en * R_nb, bg, ba, _param_d0.get(), static_cast<double>(air.baro_alt_meter) - gpos.alt_ellipsoid);
-	// the local origin follows EKF2 so the local frame outputs are interchangeable with vehicle_local_position
-	_msl_offset = static_cast<double>(gpos.alt_ellipsoid) - static_cast<double>(gpos.alt);
-	const bool ref_ok = lpos.xy_global && lpos.z_global && std::isfinite(lpos.ref_lat) && std::isfinite(lpos.ref_lon);
-	const double ref_lat = ref_ok ? lpos.ref_lat : gpos.lat;
-	const double ref_lon = ref_ok ? lpos.ref_lon : gpos.lon;
-	const double ref_h = static_cast<double>(gpos.alt_ellipsoid) + (ref_ok ? static_cast<double>(lpos.z) : 0.0);
+	_core.init(pos, v_ecef, R_en * R_nb, bg, ba, _param_d0.get(), static_cast<double>(air.baro_alt_meter) - alt, sig_p, sig_v,
+		   sig_att);
+
+	// the local origin follows EKF2 when it has one, so local outputs are interchangeable with vehicle_local_position
+	_msl_offset = have_gpos ? static_cast<double>(gpos.alt_ellipsoid) - static_cast<double>(gpos.alt)
+		      : alt - static_cast<double>(air.baro_alt_meter);
+	const bool ref_ok = have_gpos && have_lpos && lpos.xy_global && lpos.z_global && std::isfinite(lpos.ref_lat)
+			    && std::isfinite(lpos.ref_lon);
+	const double ref_lat = ref_ok ? lpos.ref_lat : lat_deg;
+	const double ref_lon = ref_ok ? lpos.ref_lon : lon_deg;
+	const double ref_h = ref_ok ? static_cast<double>(gpos.alt_ellipsoid) + static_cast<double>(lpos.z) : alt;
 	_ltp.setOrigin(math::radians(ref_lat), math::radians(ref_lon), ref_h);
 	_ref_timestamp = ref_ok ? lpos.ref_timestamp : now;
 	_map.initReference(ref_lat, ref_lon, _ref_timestamp);
 	_out.reset(_core);
+
+	_init_pos_used = static_cast<uint8_t>(pos_used);
+	_init_att_used = static_cast<uint8_t>(att_src);
+	PX4_INFO("initialized: position %s, attitude %s, lat %.6f lon %.6f alt %.1f m, speed %.1f m/s, heading %.1f deg",
+		 pos_used == INIT_MANUAL ? "manual" : pos_used == INIT_SECONDARY ? "Iridium" : "EKF2",
+		 att_src == INIT_MANUAL ? "manual heading" : att_src == INIT_SECONDARY ? "mag heading" : "EKF2", lat_deg, lon_deg, alt,
+		 (double)v_ned.norm(), (double)math::degrees(matrix::Eulerf(toQuatf(R_nb)).psi()));
+
+	_manual = ManualInit();
+	_align.reset();
+	_init_wait = nullptr;
 	_initialized = true;
 	_last_aiding = 0;
 	_latency_floor_valid = false;
 	_n_resets++;
 	return true;
 }
-
 void ApntIns::processImu(const vehicle_imu_s &imu)
 {
+	if (_manual_pending.load()) {
+		_manual = _manual_req;
+		_manual_pending.store(false);
+		_initialized = false;
+		_align.reset();
+	}
+
 	if (_reset_requested || (_initialized && !_core.healthy())) {
 		_initialized = false;
 		_reset_requested = false;
+		_manual = ManualInit();
+		_align.reset();
 	}
 
-	if (!_initialized && !tryInit()) {
-		return;
+	if (!_initialized) {
+		// stationary alignment data for initialization without EKF2 attitude or velocity
+		_align.addImu(Vec3(imu.delta_angle[0], imu.delta_angle[1], imu.delta_angle[2]),
+			      Vec3(imu.delta_velocity[0], imu.delta_velocity[1], imu.delta_velocity[2]), imu.delta_angle_dt * 1e-6);
+		vehicle_magnetometer_s mag;
+
+		while (_mag_sub.update(&mag)) {
+			if (PX4_ISFINITE(mag.magnetometer_ga[0]) && PX4_ISFINITE(mag.magnetometer_ga[1]) && PX4_ISFINITE(mag.magnetometer_ga[2])) {
+				_align.addMag(Vec3(mag.magnetometer_ga[0], mag.magnetometer_ga[1], mag.magnetometer_ga[2]));
+			}
+		}
+
+		// keep the window recent: restart it on motion and when it has grown stale
+		const float win = _param_init_t.get();
+
+		if (_align.status(win) == Aligner::Status::NotStationary || _align.duration() > 3.0 * win) {
+			_align.reset();
+		}
+
+		if (!tryInit()) {
+			return;
+		}
 	}
 
 	const double dt = imu.delta_angle_dt * 1e-6;
@@ -598,6 +810,8 @@ void ApntIns::publishState(hrt_abstime ts_sample)
 	s.n_pr_rejected = _n_pr_rejected;
 	s.n_dropped = _n_dropped;
 	s.n_resets = _n_resets;
+	s.init_position_source = _init_pos_used;
+	s.init_attitude_source = _init_att_used;
 	_state_pub.publish(s);
 }
 
@@ -613,6 +827,9 @@ int ApntIns::print_status()
 			 (double)_core.sigma(IDX_V), _core.clockDrift(), (double)_core.sigma(IDX_D));
 	}
 
+	PX4_INFO("last init: position %s, attitude %s%s%s", _init_pos_used == INIT_MANUAL ? "manual" : _init_pos_used == INIT_SECONDARY ? "Iridium" : "EKF2",
+		 _init_att_used == INIT_MANUAL ? "manual heading" : _init_att_used == INIT_SECONDARY ? "mag heading" : "EKF2",
+		 _init_wait ? ", waiting: " : "", _init_wait ? _init_wait : "");
 	PX4_INFO("rr fused %" PRIu32 " rejected %" PRIu32 ", pr fused %" PRIu32 " rejected %" PRIu32 ", dropped %" PRIu32
 		 ", inits %" PRIu32 ", last delay %.3f s", _n_rr_fused, _n_rr_rejected, _n_pr_fused, _n_pr_rejected, _n_dropped, _n_resets,
 		 (double)_last_delay);
@@ -646,7 +863,15 @@ Publishes apnt_ins_state, apnt_ins_aid_source and the outputs above.
 
 	PRINT_MODULE_USAGE_NAME("apnt_ins", "estimator");
 	PRINT_MODULE_USAGE_COMMAND("start");
-	PRINT_MODULE_USAGE_COMMAND_DESCR("reset", "Re-initialize from EKF2");
+	PRINT_MODULE_USAGE_COMMAND_DESCR("reset", "Re-initialize from the sources set by APNT_INIT_POS and APNT_INIT_HDG");
+	PRINT_MODULE_USAGE_COMMAND_DESCR("init", "Re-initialize once with values from the command line (vehicle must be at rest for -y)");
+	PRINT_MODULE_USAGE_PARAM_FLOAT('l', 0, -90, 90, "Latitude [deg]", true);
+	PRINT_MODULE_USAGE_PARAM_FLOAT('o', 0, -180, 180, "Longitude [deg]", true);
+	PRINT_MODULE_USAGE_PARAM_FLOAT('a', 0, -1000, 100000, "Altitude above the WGS84 ellipsoid [m]", true);
+	PRINT_MODULE_USAGE_PARAM_FLOAT('y', 0, -360, 360, "True heading [deg]", true);
+	PRINT_MODULE_USAGE_PARAM_FLOAT('n', 0, -500, 500, "North velocity [m/s] (with -e and -d, default 0)", true);
+	PRINT_MODULE_USAGE_PARAM_FLOAT('e', 0, -500, 500, "East velocity [m/s]", true);
+	PRINT_MODULE_USAGE_PARAM_FLOAT('d', 0, -500, 500, "Down velocity [m/s]", true);
 	PRINT_MODULE_USAGE_DEFAULT_COMMANDS();
 	return 0;
 }
