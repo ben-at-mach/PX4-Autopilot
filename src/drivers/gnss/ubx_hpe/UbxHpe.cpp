@@ -60,6 +60,8 @@
 #include <px4_platform_common/param.h>
 #include <px4_platform_common/posix.h>
 #include <px4_platform_common/tasks.h>
+#include <px4_platform_common/time.h>
+#include <systemlib/system_time_source.h>
 #include <uORB/Publication.hpp>
 #include <uORB/PublicationMulti.hpp>
 #include <uORB/topics/gps_dump.h>
@@ -176,6 +178,7 @@ private:
 	static void handle_ubx_trampoline(void *context, uint8_t msg_class, uint8_t msg_id, const uint8_t *payload,
 					  uint16_t length);
 	void handle_nav_pvt(const uint8_t *payload, uint16_t length);
+	void sync_system_clock(uint64_t utc_usec);
 	void handle_nav_hpposllh(const uint8_t *payload, uint16_t length);
 	void handle_relative(uint8_t msg_id, const uint8_t *payload, uint16_t length);
 	void handle_nav_clock(const uint8_t *payload, uint16_t length);
@@ -259,7 +262,6 @@ private:
 	bool _pending_gnss {false};
 	uint32_t _pending_itow {0};
 	hrt_abstime _pending_time {0};
-	hrt_abstime _pending_sample_time {0};
 	hrt_abstime _hp_seen_time {0};
 	bool _relpos {false};
 	bool _raw_decode {false};
@@ -1314,16 +1316,46 @@ void UbxHpe::handle_nav_pvt(const uint8_t *payload, uint16_t length)
 
 	_last_utc_usec = _gnss.time_utc_usec;
 	_last_utc_itow = itow;
+	sync_system_clock(_gnss.time_utc_usec);
 
 	_pending_gnss = true;
 	_pending_itow = itow;
 	_pending_time = hrt_absolute_time();
-	_pending_sample_time = _sample_time;
 
 	const bool hp_expected = _hp_seen_time != 0 && _pending_time - _hp_seen_time < kHpSeenTimeout;
 
 	if (!hp_expected) {
 		publish_pending_gnss();
+	}
+}
+
+// Same policy as the generic GPS driver: only set the RTC when it is far off, because setting it on NuttX pauses interrupts
+void UbxHpe::sync_system_clock(uint64_t utc_usec)
+{
+	constexpr int64_t kSetClockDriftS = 5;
+
+	if (utc_usec == 0) {
+		return;
+	}
+
+	timespec system_time {};
+	px4_clock_gettime(CLOCK_REALTIME, &system_time);
+
+	const int64_t gps_sec = static_cast<int64_t>(utc_usec / 1000000);
+	const int64_t drift = static_cast<int64_t>(system_time.tv_sec) - gps_sec;
+
+	if (drift < kSetClockDriftS && drift > -kSetClockDriftS) {
+		return;
+	}
+
+	int32_t sys_time_src = 0;
+	param_get(param_find("SYS_TIME_SRC"), &sys_time_src);
+
+	if (sys_time_src & SYS_TIME_SRC_GPS) {
+		timespec gps_time {};
+		gps_time.tv_sec = static_cast<time_t>(gps_sec);
+		gps_time.tv_nsec = static_cast<long>((utc_usec % 1000000) * 1000);
+		px4_clock_settime(CLOCK_REALTIME, &gps_time);
 	}
 }
 
@@ -1345,7 +1377,7 @@ void UbxHpe::handle_relative(uint8_t msg_id, const uint8_t *payload, uint16_t le
 	}
 
 	rel.timestamp = hrt_absolute_time();
-	rel.timestamp_sample = _sample_time;
+	rel.timestamp_sample = 0; // see publish_pending_gnss
 	rel.device_id = _device_id;
 	rel.time_utc_usec = ubx_hpe::utc_from_itow(itow, _last_utc_usec, _last_utc_itow);
 	_sensor_gnss_relative_pub.publish(rel);
@@ -1380,8 +1412,12 @@ void UbxHpe::publish_pending_gnss()
 	}
 
 	_pending_gnss = false;
-	_gnss.timestamp = hrt_absolute_time();
-	_gnss.timestamp_sample = _pending_sample_time;
+	// timestamp is when the NAV-PVT arrived, not when the sample is published after the NAV-HPPOSLLH wait. The sensors
+	// module subtracts a fixed delay from it and PPS capture extrapolates from it. timestamp_sample stays 0 like the
+	// GPS driver, because the receiver latency is unknown here and a value below timestamp is used as is, which would
+	// skip the SENS_GNSSn_DELAY correction.
+	_gnss.timestamp = _pending_time;
+	_gnss.timestamp_sample = 0;
 	_gnss.timestamp_time_relative = 0;
 	_gnss.device_id = _device_id;
 	_gnss.hdop = _hdop;

@@ -491,3 +491,14 @@ With `UBX_HPE_DECODE=1` the driver also parses the receiver stream (after the by
 Heading is only reported valid with a fixed carrier solution, a valid relative position and a baseline under 10 m, as in the generic GPS driver. The moving-base role setup itself (base RTCM output, rover input) is not configured by this driver.
 
 `sensor_gnss_obs_epoch` and `sensor_gnss_nav_bits` follow the raw observable messages in machindustries/gnss (commit fd6535c). `MAX_WORDS` of the nav bits message is 16 instead of 10 because the X20 reports up to 16 words per subframe. Loss of lock is not set in the observation flags, the receiver does not report it, it has to be derived from lock time between epochs. The ephemeris and ionosphere/UTC messages from that commit are not ported, so nothing decodes SFRBX words into ephemerides yet.
+
+## Timing
+
+How the driver timestamps sensor_gnss so it behaves like the generic GPS driver for the rest of PX4.
+
+- `CFG-RATE-TIMEREF` is set to UTC (0) when the driver owns the global receiver config (`UBX_HPE_PORT=1`), as the GPS driver does. The receiver default is GPS (1). Epochs then fall on UTC second boundaries. The offset to GPS time is a whole number of seconds, so the epoch grid is the same either way. NAV iTOW is still read as GPS time of week. The driver only uses it to pair messages of one epoch and to extend a NAV-PVT UTC time to other messages, so it does not depend on the alignment. This has not been confirmed on an X20 yet.
+- `sensor_gnss.timestamp` is when the NAV-PVT arrived, not when the sample is published after the NAV-HPPOSLLH wait.
+- `timestamp_sample` is 0 on sensor_gnss and sensor_gnss_relative. The sensors module applies `SENS_GNSSn_DELAY` only when it is 0 or not below `timestamp`, and uses a smaller driver value as is. A serial arrival time would therefore skip the receiver latency correction. The other topics (signals, RF, spectrum, observations, nav bits) carry the serial chunk arrival time, uncorrected, and nothing in PX4 uses it for fusion.
+- `time_utc_usec` is the UTC of the NAV-PVT epoch, 0 unless date, time and fully resolved are all valid. PPS capture builds its timestamp from it plus the time since `timestamp`, so both must refer to the same epoch.
+- The system clock is set from NAV-PVT UTC when it is 5 s or more off and `SYS_TIME_SRC` includes GPS, the same policy as the GPS driver.
+- `PPS_CAP_GPS_ID` and `SENS_GNSSn_ID` name this receiver by its device ID: bus type serial, devtype UBX 20, bus is the receiver port.
