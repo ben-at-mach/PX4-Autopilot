@@ -508,3 +508,10 @@ TODO: check UTC against GPS time alignment on hardware, with the receiver set to
 - Confirm the `PPS_CAP_GPS_ID` and `sensors` path gives the same corrected sample time with either setting, using a PPS capture.
 - Decide whether `UBX_HPE_PORT=1` should keep forcing UTC like the GPS driver, or leave the receiver default.
 - Decide whether setting the system clock from NAV-PVT should stay on by default.
+
+TODO: make the raw observable and navigation messages vendor neutral after hardware testing. `sensor_gnss_obs_epoch` and `sensor_gnss_nav_bits` currently use u-blox numbering and packing.
+- Identity: `gnss_id` and `sig_id` are u-blox numbers. Replace them with constellation and signal enums based on RINEX 3 and RTCM signal codes, and map from u-blox in the driver.
+- `receiver_status` holds raw u-blox bits. Replace it with named flags.
+- Nav bits: `words` are as u-blox delivers them. Add a message type tag, and convert to the packing in each constellation ICD once a capture is available to check it against.
+- Ephemeris and ionosphere/UTC messages (machindustries/gnss `fd6535c`) should be neutral from the start when ported.
+- The ROS side in machindustries/gnss uses the same u-blox numbering and needs the same change.
