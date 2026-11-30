@@ -475,9 +475,13 @@ With `UBX_HPE_DECODE=1` the driver also parses the receiver stream (after the by
 | NAV-STATUS, SEC-SIG, RXM-COR | `sensor_gnss` spoofing, jamming and corrections fields. SEC-SIG takes over jamming (and spoofing, v2+) once seen, because MON-RF jammingState is always 0 on those receivers |
 | MON-RF | `sensor_gnss_rf_block0..2`, plus noise, AGC and worst-case jamming in `sensor_gnss` |
 | MON-SPAN | `sensor_gnss_spectrum_block0..2` |
+| NAV-RELPOSNED (`UBX_HPE_RELPOS`) | `sensor_gnss_relative`, for the rover of a moving-base pair (two X20P or two F9P) |
+| NAV-DAHEADING (`UBX_HPE_DAHDG`) | `sensor_gnss_relative`, for a single X20D. The param also enables the message output and zeroes the receiver heading offset |
 | NAV-SAT | `satellite_info` (used satellites first, 40 max) |
 | NAV-SIG | `sensor_gnss_signals` (used signals first, 128 max) |
 
 `vehicle_gnss` is published by the sensors module from `sensor_gnss`, not by this driver. Parsing lives in `UbxHpeParser.*` with no dependency on the module class and is covered by `UbxHpeParserTest.cpp`.
 
-Not decoded yet: NAV-RELPOSNED, the SEC-SIG per-frequency jam list, NAV-CLOCK, MON-SYS and MON-COMMS.
+Heading is only reported valid with a fixed carrier solution, a valid relative position and a baseline under 10 m, as in the generic GPS driver. The moving-base role setup itself (base RTCM output, rover input) is not configured by this driver.
+
+Not decoded yet: the SEC-SIG per-frequency jam list, NAV-CLOCK, MON-SYS and MON-COMMS.

@@ -65,6 +65,7 @@
 #include <uORB/topics/gps_dump.h>
 #include <uORB/topics/satellite_info.h>
 #include <uORB/topics/sensor_gnss.h>
+#include <uORB/topics/sensor_gnss_relative.h>
 #include <uORB/topics/sensor_gnss_rf.h>
 #include <uORB/topics/sensor_gnss_signals.h>
 #include <uORB/topics/sensor_gnss_spectrum.h>
@@ -170,6 +171,8 @@ private:
 					  uint16_t length);
 	void handle_nav_pvt(const uint8_t *payload, uint16_t length);
 	void handle_nav_hpposllh(const uint8_t *payload, uint16_t length);
+	void handle_relative(uint8_t msg_id, const uint8_t *payload, uint16_t length);
+	bool configure_heading_output();
 	void handle_nav_status(const uint8_t *payload, uint16_t length);
 	void handle_sec_sig(const uint8_t *payload, uint16_t length);
 	void handle_rxm_cor(const uint8_t *payload, uint16_t length);
@@ -247,6 +250,10 @@ private:
 	hrt_abstime _pending_time {0};
 	hrt_abstime _pending_sample_time {0};
 	hrt_abstime _hp_seen_time {0};
+	bool _relpos {false};
+	bool _dual_antenna_heading {false};
+	uint64_t _last_utc_usec {0};
+	uint32_t _last_utc_itow {0};
 	bool _got_sec_sig_jamming {false};
 	bool _got_sec_sig_spoofing {false};
 	float _hdop {NAN};
@@ -256,6 +263,7 @@ private:
 	uint32_t _decode_errors {0};
 
 	uORB::PublicationMulti<sensor_gnss_s> _sensor_gnss_pub {ORB_ID(sensor_gnss)};
+	uORB::PublicationMulti<sensor_gnss_relative_s> _sensor_gnss_relative_pub {ORB_ID(sensor_gnss_relative)};
 	uORB::PublicationMulti<satellite_info_s> _satellite_info_pub {ORB_ID(satellite_info)};
 	uORB::PublicationMulti<sensor_gnss_signals_s> _sensor_gnss_signals_pub {ORB_ID(sensor_gnss_signals)};
 	uORB::PublicationMulti<sensor_gnss_rf_s> _sensor_gnss_rf_pub[ubx_hpe::kMaxRfBlocks] {
@@ -285,6 +293,8 @@ UbxHpe::UbxHpe(const char *device, uint32_t baudrate, const char *output_path, b
 	_span_rate = static_cast<uint8_t>(get_int_param("UBX_HPE_SPAN", 50));
 	_sfrbx_rate = static_cast<uint8_t>(get_int_param("UBX_HPE_SFRBX", 100));
 	_decode = get_int_param("UBX_HPE_DECODE", 0) != 0;
+	_relpos = get_int_param("UBX_HPE_RELPOS", 0) != 0;
+	_dual_antenna_heading = get_int_param("UBX_HPE_DAHDG", 0) != 0;
 
 	device::Device::DeviceId id {};
 	id.devid_s.bus_type = device::Device::DeviceBusType_SERIAL;
@@ -690,6 +700,24 @@ bool UbxHpe::configure_global_receiver_rate()
 	       && send_cfg_valset(payload, offset, true);
 }
 
+bool UbxHpe::configure_heading_output()
+{
+	if (!_dual_antenna_heading) {
+		return true;
+	}
+
+	uint8_t payload[24] {};
+	size_t offset = 4;
+	payload[0] = 0;
+	payload[1] = 0x01;
+
+	// The receiver side offset is zeroed so heading is the measured antenna baseline, as in the generic GPS driver
+	return append_u8(payload, sizeof(payload), offset,
+			 msgout_key_for_port(cfg_key::MSGOUT_UBX_NAV_DAHEADING_I2C, _receiver_port), _sol_rate)
+	       && append_u32(payload, sizeof(payload), offset, cfg_key::NAVSPG_DAHEADING_OFFSET, 0)
+	       && send_cfg_valset(payload, offset, true);
+}
+
 bool UbxHpe::configure_message_rates()
 {
 	uint8_t payload[96] {};
@@ -832,6 +860,11 @@ int UbxHpe::configure_receiver()
 	if (!configure_message_rates()) {
 		PX4_WARN("message-output config failed");
 		return PX4_ERROR;
+	}
+
+	// Only X20D has NAV-DAHEADING, so a rejection here must not fail the rest of the configuration
+	if (!configure_heading_output()) {
+		PX4_WARN("NAV-DAHEADING output config rejected, receiver may not support dual antenna heading");
 	}
 
 	PX4_INFO("configured receiver %s for UBX-only output", _receiver_port == ReceiverPort::UART2 ? "UART2" : "UART1");
@@ -1200,6 +1233,9 @@ void UbxHpe::handle_ubx(uint8_t msg_class, uint8_t msg_id, const uint8_t *payloa
 
 		case ubx_hpe::kIdNavHpPosLlh: handle_nav_hpposllh(payload, length); return;
 
+		case ubx_hpe::kIdNavRelPosNed: // fallthrough
+		case ubx_hpe::kIdNavDaHeading: handle_relative(msg_id, payload, length); return;
+
 		case ubx_hpe::kIdNavStatus: handle_nav_status(payload, length); return;
 
 		default: break;
@@ -1242,6 +1278,9 @@ void UbxHpe::handle_nav_pvt(const uint8_t *payload, uint16_t length)
 		return;
 	}
 
+	_last_utc_usec = _gnss.time_utc_usec;
+	_last_utc_itow = itow;
+
 	_pending_gnss = true;
 	_pending_itow = itow;
 	_pending_time = hrt_absolute_time();
@@ -1252,6 +1291,30 @@ void UbxHpe::handle_nav_pvt(const uint8_t *payload, uint16_t length)
 	if (!hp_expected) {
 		publish_pending_gnss();
 	}
+}
+
+void UbxHpe::handle_relative(uint8_t msg_id, const uint8_t *payload, uint16_t length)
+{
+	const bool daheading = (msg_id == ubx_hpe::kIdNavDaHeading);
+
+	if (daheading ? !_dual_antenna_heading : !_relpos) {
+		return;
+	}
+
+	sensor_gnss_relative_s rel;
+	uint32_t itow = 0;
+
+	if (!(daheading ? ubx_hpe::decode_nav_daheading(payload, length, rel, itow)
+	      : ubx_hpe::decode_nav_relposned(payload, length, rel, itow))) {
+		++_decode_errors;
+		return;
+	}
+
+	rel.timestamp = hrt_absolute_time();
+	rel.timestamp_sample = _sample_time;
+	rel.device_id = _device_id;
+	rel.time_utc_usec = ubx_hpe::utc_from_itow(itow, _last_utc_usec, _last_utc_itow);
+	_sensor_gnss_relative_pub.publish(rel);
 }
 
 void UbxHpe::handle_nav_hpposllh(const uint8_t *payload, uint16_t length)

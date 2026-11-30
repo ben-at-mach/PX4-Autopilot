@@ -137,6 +137,31 @@ parameters:
         max: 1
         default: 0
         reboot_required: true
+      UBX_HPE_RELPOS:
+        description:
+          short: Publish NAV-RELPOSNED
+          long: |
+            Decode NAV-RELPOSNED and publish sensor_gnss_relative. Use on the rover of a moving-base pair
+            such as two ZED-X20P or two ZED-F9P receivers. Requires UBX_HPE_DECODE. The receiver outputs
+            NAV-RELPOSNED regardless, so it is always in the log.
+        type: int32
+        min: 0
+        max: 1
+        default: 0
+        reboot_required: true
+      UBX_HPE_DAHDG:
+        description:
+          short: Dual antenna heading
+          long: |
+            Enable NAV-DAHEADING output and publish it on sensor_gnss_relative. For a single ZED-X20D
+            receiver with two antennas. Also zeroes the receiver heading offset so the heading is the
+            measured antenna baseline. Requires UBX_HPE_DECODE. Leave off for receivers without
+            NAV-DAHEADING.
+        type: int32
+        min: 0
+        max: 1
+        default: 0
+        reboot_required: true
       UBX_HPE_FILE:
         description:
           short: Write UBX file

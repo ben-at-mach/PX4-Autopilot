@@ -51,6 +51,8 @@ static constexpr uint32_t CFG_RATE_TIMEREF = 0x20210003;
 // The driver stores I2C keys as the base and derives UART1/UART2 keys by adding
 // a port-specific offset, matching PX4's generic u-blox driver convention.
 static constexpr uint32_t MSGOUT_UBX_NAV_PVT_I2C = 0x20910006;
+static constexpr uint32_t MSGOUT_UBX_NAV_DAHEADING_I2C = 0x209103df;
+static constexpr uint32_t NAVSPG_DAHEADING_OFFSET = 0x401100e4;
 static constexpr uint32_t MSGOUT_UBX_NAV_DOP_I2C = 0x20910038;
 static constexpr uint32_t MSGOUT_UBX_NAV_HPPOSLLH_I2C = 0x20910033;
 static constexpr uint32_t MSGOUT_UBX_SEC_SIG_I2C = 0x20910634;
