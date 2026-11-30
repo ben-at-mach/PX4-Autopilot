@@ -199,6 +199,7 @@ set(msg_files
 	SensorGnss.msg
 	SensorGnssRelative.msg
 	SensorGnssRf.msg
+	SensorGnssSignals.msg
 	SensorGnssStatus.msg
 	SensorGyro.msg
 	SensorGyroFft.msg
@@ -296,8 +297,16 @@ set(msg_files
 	versioned/VtolVehicleStatus.msg
 	versioned/Wind.msg
 )
-if(CONFIG_GPS_UBX_SPAN)
-	list(APPEND msg_files SensorGnssSpectrum.msg)
+if(CONFIG_GPS_UBX_SPAN OR CONFIG_DRIVERS_GNSS_UBX_HPE)
+	list(APPEND msg_files
+		SensorGnssClock.msg
+		SensorGnssComms.msg
+		SensorGnssNavBits.msg
+		SensorGnssObsEpoch.msg
+		SensorGnssSecurity.msg
+		SensorGnssSpectrum.msg
+		SensorGnssSystem.msg
+	)
 endif()
 list(SORT msg_files)
 
