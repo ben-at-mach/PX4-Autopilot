@@ -33,3 +33,4 @@ int8 quality         # [-] [@invalid 0] Quality. Unused.
 
 # TOPICS vehicle_odometry vehicle_mocap_odometry vehicle_visual_odometry
 # TOPICS estimator_odometry
+# TOPICS apnt_ins_odometry

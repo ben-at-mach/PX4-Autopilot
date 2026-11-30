@@ -1,0 +1,5 @@
+menuconfig MODULES_APNT_INS
+	bool "apnt_ins"
+	default n
+	---help---
+		Enable the ECEF INS EKF aided by Iridium APNT range rate and pseudorange (runs next to EKF2)
