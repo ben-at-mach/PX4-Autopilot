@@ -34,6 +34,7 @@
 #pragma once
 
 #include "apnt_ins_core.hpp"
+#include "apnt_ins_gnss.hpp"
 #include "apnt_ins_init.hpp"
 #include "apnt_ins_output.hpp"
 
@@ -58,6 +59,8 @@
 #include <uORB/topics/estimator_sensor_bias.h>
 #include <uORB/topics/iridium_apnt_svi.h>
 #include <uORB/topics/parameter_update.h>
+#include <uORB/topics/sensor_gnss_nav_bits.h>
+#include <uORB/topics/sensor_gnss_obs_epoch.h>
 #include <uORB/topics/sensor_selection.h>
 #include <uORB/topics/vehicle_air_data.h>
 #include <uORB/topics/vehicle_attitude.h>
@@ -111,6 +114,8 @@ private:
 	bool tryInit();
 	void processImu(const vehicle_imu_s &imu);
 	void handleSvi(const iridium_apnt_svi_s &svi, hrt_abstime now);
+	void handleNavBits(const sensor_gnss_nav_bits_s &bits);
+	void handleGnssObs(const sensor_gnss_obs_epoch_s &obs, hrt_abstime now);
 	void handleBaro(hrt_abstime now);
 	void publishAid(const apnt_ins::UpdateResult &res, uint8_t source, int32_t sv_id, float delay, hrt_abstime ts_sample);
 	void publishState(hrt_abstime ts_sample);
@@ -141,6 +146,8 @@ private:
 	uORB::Subscription _sensor_selection_sub{ORB_ID(sensor_selection)};
 	uORB::Subscription _parameter_update_sub{ORB_ID(parameter_update)};
 	uORB::Subscription _svi_sub{ORB_ID(iridium_apnt_svi)};
+	uORB::Subscription _obs_sub{ORB_ID(sensor_gnss_obs_epoch), 0};
+	uORB::Subscription _nav_bits_sub{ORB_ID(sensor_gnss_nav_bits), 0};
 	uORB::Subscription _air_data_sub{ORB_ID(vehicle_air_data)};
 	uORB::Subscription _attitude_sub{ORB_ID(vehicle_attitude)};
 	uORB::Subscription _global_position_sub{ORB_ID(vehicle_global_position)};
@@ -177,6 +184,12 @@ private:
 
 	uint32_t _n_rr_fused{0}, _n_rr_rejected{0}, _n_pr_fused{0}, _n_pr_rejected{0}, _n_dropped{0}, _n_resets{0};
 
+	// GNSS observables (GPS L1 C/A). The state is large, so it lives on the heap with the module object.
+	apnt_ins::gnss::Aiding *_gnss{nullptr};
+	sensor_gnss_obs_epoch_s _obs{};
+	bool _obs_pending{false};
+	int _gnss_week{0};
+
 	DEFINE_PARAMETERS(
 		(ParamFloat<px4::params::APNT_SIG_A>) _param_sig_a,
 		(ParamFloat<px4::params::APNT_SIG_G>) _param_sig_g,
@@ -208,6 +221,14 @@ private:
 		(ParamFloat<px4::params::APNT_OUT_TAU_A>) _param_out_tau_a,
 		(ParamFloat<px4::params::APNT_OUT_SLW_P>) _param_out_slw_p,
 		(ParamFloat<px4::params::APNT_OUT_SLW_V>) _param_out_slw_v,
-		(ParamFloat<px4::params::APNT_OUT_SLW_A>) _param_out_slw_a
+		(ParamFloat<px4::params::APNT_OUT_SLW_A>) _param_out_slw_a,
+		(ParamInt<px4::params::APNT_GNSS_EN>) _param_gnss_en,
+		(ParamFloat<px4::params::APNT_GNSS_DLY>) _param_gnss_dly,
+		(ParamFloat<px4::params::APNT_GNSS_ELMIN>) _param_gnss_elmin,
+		(ParamFloat<px4::params::APNT_GNSS_CNOMIN>) _param_gnss_cnomin,
+		(ParamFloat<px4::params::APNT_GPR_SIG>) _param_gpr_sig,
+		(ParamFloat<px4::params::APNT_GDOP_SIG>) _param_gdop_sig,
+		(ParamFloat<px4::params::APNT_GCP_SIG>) _param_gcp_sig,
+		(ParamFloat<px4::params::APNT_GNSS_GATE>) _param_gnss_gate
 	)
 };

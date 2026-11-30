@@ -309,7 +309,7 @@ set(msg_files
 	versioned/VtolVehicleStatus.msg
 	versioned/Wind.msg
 )
-if(CONFIG_GPS_UBX_SPAN OR CONFIG_DRIVERS_GNSS_UBX_HPE)
+if(CONFIG_GPS_UBX_SPAN OR CONFIG_DRIVERS_GNSS_UBX_HPE OR CONFIG_MODULES_APNT_INS)
 	list(APPEND msg_files
 		SensorGnssClock.msg
 		SensorGnssComms.msg

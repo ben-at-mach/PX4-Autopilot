@@ -221,7 +221,7 @@ TEST(ApntInsCore, TransitionMatrixMatchesNominalPerturbation)
 	const Vec3 w = tr.dtheta_dt * DT, f_b = tr.dv_dt * DT;
 
 	for (int s = 0; s < 4000; s++) { // 20 s
-		const Mat18 F = a.transitionF();
+		const MatN F = a.transitionF();
 		float xd[N_STATES] = {};
 
 		for (int r = 0; r < N_STATES; r++) { for (int c = 0; c < N_STATES; c++) { xd[r] += F(r, c) * x[c]; } }

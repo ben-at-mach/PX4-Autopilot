@@ -60,12 +60,17 @@ namespace apnt_ins
 
 using Vec3 = matrix::Vector3<double>;
 using Mat3 = matrix::SquareMatrix<double, 3>;
-using Mat18 = matrix::SquareMatrix<float, 18>;
-using Vec18 = matrix::Vector<float, 18>;
+static constexpr int N_AMB = 12;           // carrier-phase ambiguity slots
+static constexpr int N_STATES = 20 + N_AMB;
 
-static constexpr int N_STATES = 18;
+using MatN = matrix::SquareMatrix<float, N_STATES>;
+using VecN = matrix::Vector<float, N_STATES>;
+
 enum StateIndex {
-	IDX_P = 0, IDX_V = 3, IDX_TH = 6, IDX_BG = 9, IDX_BA = 12, IDX_D = 15, IDX_HB = 16, IDX_CB = 17
+	IDX_P = 0, IDX_V = 3, IDX_TH = 6, IDX_BG = 9, IDX_BA = 12, IDX_D = 15, IDX_HB = 16, IDX_CB = 17,
+	IDX_GCB = 18, // GNSS receiver clock bias [m]
+	IDX_GD = 19,  // GNSS receiver clock drift [m/s]
+	IDX_AMB = 20  // N_AMB carrier-phase ambiguities, one per tracked signal [m]
 };
 
 static constexpr double WGS84_A = 6378137.0;
@@ -207,6 +212,23 @@ struct Config {
 	float gate_pr{6.f};
 	float sig_baro{3.f};
 
+	// GNSS observables: sigma = sqrt(a^2 + b^2 / sin^2(elevation)) * C/N0 scale (1 above gnss_cn0_good)
+	float gpr_a{1.f};         // pseudorange [m]
+	float gpr_b{3.f};
+	float gdop_a{0.1f};       // Doppler as range rate [m/s]
+	float gdop_b{0.3f};
+	float gcp_a{0.005f};      // carrier phase [m]
+	float gcp_b{0.01f};
+	float gnss_cn0_good{45.f};
+	float gate_gpr{5.f};      // innovation gates [sigma]
+	float gate_gdop{5.f};
+	float gate_gcp{5.f};
+	float q_gdrift{1e-3f};    // GNSS clock drift walk [m^2/s^3]
+	float q_gclock{1.f};      // GNSS clock bias noise on top of gcb' = gd [m^2/s]
+	float q_amb{1e-8f};       // ambiguity random walk [m^2/s]
+	float gcb0{50.f};         // GNSS clock bias sigma when set from the first epoch [m]
+	float gd0{1.f};           // GNSS clock drift sigma when set from the first epoch [m/s]
+
 	// initial uncertainty (1 sigma)
 	float p0{20.f};
 	float v0{0.5f};
@@ -224,7 +246,8 @@ struct Config {
 struct UpdateResult {
 	bool fused{false};
 	bool rejected{false};
-	bool skipped{false};      // measurement used only to set up the clock bias
+	bool skipped{false};      // measurement used only to set up the clock bias or a new carrier-phase ambiguity
+	bool no_slot{false};      // carrier phase not used, all ambiguity slots busy
 	float innovation{0.f};
 	float innovation_variance{0.f};
 	float test_ratio{0.f};    // innovation^2 / (gate^2 * S)
@@ -244,6 +267,10 @@ public:
 	{
 		_pos = pos; _vel = vel; _R = R_eb; _bg = bg; _ba = ba; _d = clock_drift; _hb = baro_bias;
 		_cb = 0.0; _cb_ref = 0.0; _cb_set = false;
+		_gcb = 0.0; _gd = 0.0; _gclk_set = false;
+
+		for (int k = 0; k < N_AMB; k++) { _amb[k] = 0.0; _amb_key[k] = 0; _amb_active[k] = false; }
+
 		_acc = Vec3(); _fe = Vec3();
 		_acc_dt = 0.f; _f_dt = Vec3();
 		_P.setZero();
@@ -270,6 +297,7 @@ public:
 		Vec3 f_dt;
 		strapdown(_pos, _vel, _R, delta_angle - _bg * dt, delta_velocity - _ba * dt, dt, _acc, f_dt);
 		_cb += _d * dt;
+		_gcb += _gd * dt;
 		_fe = f_dt / dt;
 		_acc_dt += static_cast<float>(dt);
 		_f_dt = _f_dt + f_dt;
@@ -321,7 +349,7 @@ public:
 		const double rho = dx.norm();
 		const Vec3 dv = v - sv_vel;
 		const double rd = dx.dot(dv) / rho;
-		Vec18 H;
+		VecN H;
 		H.setZero();
 
 		for (int i = 0; i < 3; i++) {
@@ -357,11 +385,11 @@ public:
 		double cb = _cb;
 		const bool delayed = delay > _cfg.min_delay;
 
-		if (delayed) { backPropagate(delay, p, v); cb = _cb - _d * delay; }
+		if (delayed) { backPropagate(delay, p, v); cb = _cb - static_cast<double>(_d) * static_cast<double>(delay); }
 
 		const Vec3 dx = p - sv_pos;
 		const double rho = dx.norm();
-		Vec18 H;
+		VecN H;
 		H.setZero();
 
 		for (int i = 0; i < 3; i++) { H(IDX_P + i) = static_cast<float>(dx(i) / rho); }
@@ -370,13 +398,196 @@ public:
 		return applyMeasurement(H, (pseudorange - _cb_ref) - rho - cb, sigma * sigma, _cfg.gate_pr, delayed ? delay : 0.f);
 	}
 
+	/** Set the GNSS receiver clock from the first epoch. @param bias [m] @param drift [m/s] */
+	void setGnssClock(double bias, double drift)
+	{
+		flushCovariance();
+		_gcb = bias; _gd = drift; _gclk_set = true;
+
+		for (int i = 0; i < N_STATES; i++) {
+			_P(IDX_GCB, i) = 0.f; _P(i, IDX_GCB) = 0.f; _P(IDX_GD, i) = 0.f; _P(i, IDX_GD) = 0.f;
+		}
+
+		_P(IDX_GCB, IDX_GCB) = _cfg.gcb0 * _cfg.gcb0;
+		_P(IDX_GD, IDX_GD) = _cfg.gd0 * _cfg.gd0;
+	}
+
+	bool gnssClockSet() const { return _gclk_set; }
+
+	/** Forget the GNSS clock, e.g. after the receiver reset its clock; the next epoch sets it again. */
+	void clearGnssClock() { _gclk_set = false; }
+
+	/** GNSS sigma [m or m/s] from the elevation [rad] and C/N0, shared by the three observables. */
+	float gnssSigma(float a, float b, float elevation, float cn0) const
+	{
+		const float s = std::sin(std::fmax(elevation, 0.087f)); // floor at 5 deg
+		float scale = 1.f;
+
+		if (cn0 > 0.f && cn0 < _cfg.gnss_cn0_good) {
+			scale = std::fmin(std::pow(10.f, (_cfg.gnss_cn0_good - cn0) / 20.f), 5.f);
+		}
+
+		return std::sqrt(a * a + b * b / (s * s)) * scale;
+	}
+
+	/**
+	 * GNSS pseudorange [m], corrected for satellite clock, group delay and troposphere. sv_pos is ECEF at the
+	 * reception epoch (Sagnac applied). Needs the GNSS clock to be set.
+	 */
+	UpdateResult updateGnssPseudorange(const Vec3 &sv_pos, double pseudorange, float sigma, float delay)
+	{
+		flushCovariance();
+		UpdateResult res;
+
+		if (!_gclk_set) { res.skipped = true; return res; }
+
+		Vec3 p = _pos, v = _vel;
+		double gcb = _gcb;
+		const bool delayed = delay > _cfg.min_delay;
+
+		if (delayed) { backPropagate(delay, p, v); gcb = _gcb - static_cast<double>(_gd) * static_cast<double>(delay); }
+
+		const Vec3 dx = p - sv_pos;
+		const double rho = dx.norm();
+		VecN H;
+		H.setZero();
+
+		for (int i = 0; i < 3; i++) { H(IDX_P + i) = static_cast<float>(dx(i) / rho); }
+
+		H(IDX_GCB) = 1.f;
+		return applyMeasurement(H, pseudorange - rho - gcb, sigma * sigma, _cfg.gate_gpr, delayed ? delay : 0.f);
+	}
+
+	/** GNSS Doppler as range rate [m/s] (minus wavelength times Doppler), corrected for satellite clock drift. */
+	UpdateResult updateGnssRangeRate(const Vec3 &sv_pos, const Vec3 &sv_vel, double range_rate, float sigma, float delay)
+	{
+		flushCovariance();
+		UpdateResult res;
+
+		if (!_gclk_set) { res.skipped = true; return res; }
+
+		Vec3 p = _pos, v = _vel;
+		const bool delayed = delay > _cfg.min_delay;
+
+		if (delayed) { backPropagate(delay, p, v); }
+
+		const Vec3 dx = p - sv_pos;
+		const double rho = dx.norm();
+		const Vec3 dv = v - sv_vel;
+		const double rd = dx.dot(dv) / rho;
+		VecN H;
+		H.setZero();
+
+		for (int i = 0; i < 3; i++) {
+			H(IDX_P + i) = static_cast<float>((dv(i) - rd * dx(i) / rho) / rho);
+			H(IDX_V + i) = static_cast<float>(dx(i) / rho);
+		}
+
+		H(IDX_GD) = 1.f;
+		return applyMeasurement(H, range_rate - (rd + _gd), sigma * sigma, _cfg.gate_gdop, delayed ? delay : 0.f);
+	}
+
+	/**
+	 * GNSS carrier phase [m], corrected for satellite clock and troposphere. key identifies the signal; the caller
+	 * chooses its encoding. A new signal takes a free slot. Its ambiguity is set from the filter prediction with the
+	 * cross-covariance e_A = -H e_x, so the first epoch carries no information and later epochs constrain the change
+	 * in range.
+	 * @param reset drop the ambiguity first (cycle slip, loss of lock)
+	 */
+	UpdateResult updateGnssCarrier(uint32_t key, const Vec3 &sv_pos, double carrier_m, float sigma, float delay,
+				       bool reset)
+	{
+		flushCovariance();
+		UpdateResult res;
+
+		if (!_gclk_set) { res.skipped = true; return res; }
+
+		int k = findSlot(key);
+
+		if (k >= 0 && reset) { releaseSlot(k); k = -1; }
+
+		Vec3 p = _pos, v = _vel;
+		double gcb = _gcb;
+		const bool delayed = delay > _cfg.min_delay;
+
+		if (delayed) { backPropagate(delay, p, v); gcb = _gcb - static_cast<double>(_gd) * static_cast<double>(delay); }
+
+		const Vec3 dx = p - sv_pos;
+		const double rho = dx.norm();
+		VecN H;
+		H.setZero();
+
+		for (int i = 0; i < 3; i++) { H(IDX_P + i) = static_cast<float>(dx(i) / rho); }
+
+		H(IDX_GCB) = 1.f;
+
+		if (k < 0) {
+			for (int i = 0; i < N_AMB; i++) {
+				if (!_amb_active[i]) { k = i; break; }
+			}
+
+			if (k < 0) { res.no_slot = true; return res; }
+
+			float R = sigma * sigma;
+			const VecN Hm = mapDelayed(H, delayed ? delay : 0.f, R);
+			_amb_key[k] = key; _amb_active[k] = true;
+			_amb[k] = carrier_m - rho - gcb;
+			VecN PH;
+
+			for (int i = 0; i < N_STATES; i++) {
+				float s = 0.f;
+
+				for (int j = 0; j < N_STATES; j++) { s += _P(i, j) * Hm(j); }
+
+				PH(i) = s;
+			}
+
+			for (int i = 0; i < N_STATES; i++) { _P(IDX_AMB + k, i) = -PH(i); _P(i, IDX_AMB + k) = -PH(i); }
+
+			_P(IDX_AMB + k, IDX_AMB + k) = Hm.dot(PH) + R;
+			res.skipped = true;
+			return res;
+		}
+
+		H(IDX_AMB + k) = 1.f;
+		return applyMeasurement(H, carrier_m - rho - gcb - _amb[k], sigma * sigma, _cfg.gate_gcp, delayed ? delay : 0.f);
+	}
+
+	int findSlot(uint32_t key) const
+	{
+		for (int i = 0; i < N_AMB; i++) {
+			if (_amb_active[i] && _amb_key[i] == key) { return i; }
+		}
+
+		return -1;
+	}
+
+	bool slotActive(int k) const { return _amb_active[k]; }
+	uint32_t slotKey(int k) const { return _amb_key[k]; }
+
+	int activeSlots() const
+	{
+		int n = 0;
+
+		for (int i = 0; i < N_AMB; i++) { n += _amb_active[i] ? 1 : 0; }
+
+		return n;
+	}
+
+	void releaseSlot(int k)
+	{
+		_amb_active[k] = false; _amb_key[k] = 0; _amb[k] = 0.0;
+
+		for (int i = 0; i < N_STATES; i++) { _P(IDX_AMB + k, i) = 0.f; _P(i, IDX_AMB + k) = 0.f; }
+	}
+
 	/** Baro altitude [m] on the same datum as the initial baro bias (the bias absorbs the MSL/ellipsoid offset). */
 	UpdateResult updateBaro(double baro_alt)
 	{
 		flushCovariance();
 		double lat, lon, h;
 		ecefToGeodetic(_pos, lat, lon, h);
-		Vec18 H;
+		VecN H;
 		H.setZero();
 		H(IDX_P + 0) = static_cast<float>(std::cos(lat) * std::cos(lon));
 		H(IDX_P + 1) = static_cast<float>(std::cos(lat) * std::sin(lon));
@@ -386,7 +597,7 @@ public:
 	}
 
 	/** Error-state transition for the current nominal state (exposed for tests). */
-	Mat18 transitionF() const { Mat18 F; buildF(_R, _fe, _pos, F); return F; }
+	MatN transitionF() const { MatN F; buildF(_R, _fe, _pos, F); return F; }
 
 	// accessors
 	const Vec3 &position() const { return _pos; }
@@ -398,7 +609,9 @@ public:
 	double clockBias() const { return _cb; }
 	bool clockBiasSet() const { return _cb_set; }
 	double baroBias() const { return _hb; }
-	const Mat18 &covariance() const { return _P; }
+	double gnssClockBias() const { return _gcb; }
+	double gnssClockDrift() const { return _gd; }
+	const MatN &covariance() const { return _P; }
 	float sigma(int i) const { return std::sqrt(_P(i, i)); }
 	Vec3 acceleration() const { return _acc; }
 
@@ -414,7 +627,7 @@ public:
 
 private:
 	// The 18x18 products are written out in loops so no matrix temporaries land on the work-queue stack.
-	static void mul(const Mat18 &A, const Mat18 &B, Mat18 &C)
+	static void mul(const MatN &A, const MatN &B, MatN &C)
 	{
 		for (int i = 0; i < N_STATES; i++) {
 			for (int j = 0; j < N_STATES; j++) {
@@ -428,7 +641,7 @@ private:
 	}
 
 	/** C = A * B^T */
-	static void mulT(const Mat18 &A, const Mat18 &B, Mat18 &C)
+	static void mulT(const MatN &A, const MatN &B, MatN &C)
 	{
 		for (int i = 0; i < N_STATES; i++) {
 			for (int j = 0; j < N_STATES; j++) {
@@ -441,14 +654,14 @@ private:
 		}
 	}
 
-	static void scale(Mat18 &A, float s)
+	static void scale(MatN &A, float s)
 	{
 		for (int i = 0; i < N_STATES; i++) {
 			for (int j = 0; j < N_STATES; j++) { A(i, j) *= s; }
 		}
 	}
 
-	static void buildF(const Mat3 &R, const Vec3 &fe, const Vec3 &pos, Mat18 &F)
+	static void buildF(const Mat3 &R, const Vec3 &fe, const Vec3 &pos, MatN &F)
 	{
 		F.setZero();
 		const Mat3 G = gravityGradient(pos);
@@ -469,6 +682,7 @@ private:
 		}
 
 		F(IDX_CB, IDX_D) = 1.f;
+		F(IDX_GCB, IDX_GD) = 1.f;
 	}
 
 	void qDiag(float dt, float q[N_STATES]) const
@@ -485,12 +699,16 @@ private:
 		q[IDX_D] = _cfg.q_drift * dt;
 		q[IDX_HB] = _cfg.q_baro * dt;
 		q[IDX_CB] = _cfg.q_clock * dt;
+		q[IDX_GD] = _cfg.q_gdrift * dt;
+		q[IDX_GCB] = _cfg.q_gclock * dt;
+
+		for (int k = 0; k < N_AMB; k++) { q[IDX_AMB + k] = _amb_active[k] ? _cfg.q_amb * dt : 0.f; }
 	}
 
 	/** Nominal position and velocity at the measurement time, using the last IMU acceleration. */
 	void backPropagate(float delay, Vec3 &p, Vec3 &v) const
 	{
-		p = _pos - _vel * static_cast<double>(delay) + _acc * (0.5 * delay * delay);
+		p = _pos - _vel * static_cast<double>(delay) + _acc * (0.5 * static_cast<double>(delay) * static_cast<double>(delay));
 		v = _vel - _acc * static_cast<double>(delay);
 	}
 
@@ -498,15 +716,15 @@ private:
 	 * Scalar update. With delay > 0, H is the measurement row at the delayed state: it is mapped to the current
 	 * error state with Phi^-1 = I - F delay + (F delay)^2 / 2 and R is inflated by H' Qd H'^T.
 	 */
-	UpdateResult applyMeasurement(const Vec18 &H_delayed, double innovation, float R, float gate, float delay)
+	VecN mapDelayed(const VecN &H_delayed, float delay, float &R)
 	{
-		Vec18 H = H_delayed;
+		VecN H = H_delayed;
 
 		if (delay > 0.f) {
 			// H' = H (I - Fd + Fd^2 / 2) with Fd = F delay, as column vectors: H' = H - Fd^T H + Fd^T (Fd^T H) / 2
 			buildF(_R, _fe, _pos, _T1);
 			scale(_T1, delay);
-			Vec18 t1, t2;
+			VecN t1, t2;
 
 			for (int i = 0; i < N_STATES; i++) {
 				float s = 0.f;
@@ -531,9 +749,15 @@ private:
 			for (int i = 0; i < N_STATES; i++) { R += H(i) * H(i) * q[i]; }
 		}
 
+		return H;
+	}
+
+	UpdateResult applyMeasurement(const VecN &H_delayed, double innovation, float R, float gate, float delay)
+	{
+		const VecN H = mapDelayed(H_delayed, delay, R);
 		UpdateResult res;
 		res.variance_used = R;
-		Vec18 PH;
+		VecN PH;
 
 		for (int i = 0; i < N_STATES; i++) {
 			float s = 0.f;
@@ -554,13 +778,13 @@ private:
 
 		res.test_ratio = static_cast<float>(innovation * innovation) / ((gate > 0.f ? gate * gate : 1.f) * S);
 
-		if (gate > 0.f && std::fabs(innovation) > static_cast<double>(gate) * std::sqrt(S)) {
+		if (gate > 0.f && std::fabs(innovation) > static_cast<double>(gate * std::sqrt(S))) {
 			res.rejected = true;
 			return res;
 		}
 
-		const Vec18 K = PH / S;
-		const Vec18 dx = K * static_cast<float>(innovation);
+		const VecN K = PH / S;
+		const VecN dx = K * static_cast<float>(innovation);
 		inject(dx);
 
 		for (int i = 0; i < N_STATES; i++) {
@@ -579,22 +803,27 @@ private:
 		return res;
 	}
 
-	void inject(const Vec18 &dx)
+	void inject(const VecN &dx)
 	{
-		const Vec3 dp(dx(IDX_P), dx(IDX_P + 1), dx(IDX_P + 2));
-		const Vec3 dv(dx(IDX_V), dx(IDX_V + 1), dx(IDX_V + 2));
-		const Vec3 dth(dx(IDX_TH), dx(IDX_TH + 1), dx(IDX_TH + 2));
+		const auto D = [&dx](int i) { return static_cast<double>(dx(i)); };
+		const Vec3 dp(D(IDX_P), D(IDX_P + 1), D(IDX_P + 2));
+		const Vec3 dv(D(IDX_V), D(IDX_V + 1), D(IDX_V + 2));
+		const Vec3 dth(D(IDX_TH), D(IDX_TH + 1), D(IDX_TH + 2));
 		_pos = _pos + dp;
 		_vel = _vel + dv;
 		Mat3 I;
 		I.setIdentity();
 		_R = orthonormalize((I + skew(dth)) * _R);
 
-		for (int i = 0; i < 3; i++) { _bg(i) += dx(IDX_BG + i); _ba(i) += dx(IDX_BA + i); }
+		for (int i = 0; i < 3; i++) { _bg(i) += D(IDX_BG + i); _ba(i) += D(IDX_BA + i); }
 
-		_d += dx(IDX_D);
-		_hb += dx(IDX_HB);
-		_cb += dx(IDX_CB);
+		_d += D(IDX_D);
+		_hb += D(IDX_HB);
+		_cb += D(IDX_CB);
+		_gcb += D(IDX_GCB);
+		_gd += D(IDX_GD);
+
+		for (int k = 0; k < N_AMB; k++) { _amb[k] += D(IDX_AMB + k); }
 	}
 
 	void symmetrize()
@@ -613,9 +842,14 @@ private:
 	Mat3 _R;
 	double _d{0.0}, _hb{0.0}, _cb{0.0}, _cb_ref{0.0};
 	bool _cb_set{false};
+	double _gcb{0.0}, _gd{0.0};
+	bool _gclk_set{false};
+	double _amb[N_AMB] {};
+	uint32_t _amb_key[N_AMB] {};
+	bool _amb_active[N_AMB] {};
 	float _acc_dt{0.f};
-	Mat18 _P;
-	Mat18 _T1, _T2; // scratch
+	MatN _P;
+	MatN _T1, _T2; // scratch
 };
 
 } // namespace apnt_ins

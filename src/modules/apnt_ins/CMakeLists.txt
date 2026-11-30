@@ -38,6 +38,7 @@ px4_add_module(
 		ApntIns.cpp
 		ApntIns.hpp
 		apnt_ins_core.hpp
+		apnt_ins_gnss.hpp
 	MODULE_CONFIG
 		module.yaml
 	DEPENDS
@@ -47,3 +48,4 @@ px4_add_module(
 )
 
 px4_add_unit_gtest(SRC apnt_ins_test.cpp)
+px4_add_unit_gtest(SRC apnt_ins_gnss_test.cpp)

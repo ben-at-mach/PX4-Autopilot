@@ -15,3 +15,5 @@ uint8 channel				# receiver tracking channel
 uint8 num_words				# number of valid entries in words
 uint8 MAX_WORDS = 16
 uint32[16] words			# words as delivered by the receiver, frame dependent bit packing
+
+uint8 ORB_QUEUE_LENGTH = 16		# a receiver emits one message per tracked satellite in a burst
