@@ -111,3 +111,5 @@ Real-data check (`replay/apnt_ins_gnss_replay.cpp`, 2026-11-24 airborne X20P log
 
 - `apnt_ins_test.cpp`: finite-difference check of the error-state transition against the nonlinear mechanization, clock-reference and gate behavior, convergence on a synthetic scenario with 1e14 m pseudorange offset, and the delayed update (at 0.7 s delay, 4 seeds, the forward approximation beats applying the measurement at arrival).
 - Replay against `dippy/apnt_soop/filters/ins_delay.py` on the 2026-11-24 log, 30 min, 0.7 s delay, method approx: same accept and reject counts (range rate 4038/0, pseudorange 4035/2), position difference median 0.017 m and max 0.20 m, velocity difference max 0.0135 m/s. Over 4 min at 0.3 s: max 0.07 m and 0.003 m/s. The Python filter was given the pseudorange with a constant removed: with the absolute ~1e14 m clock bias its `cb += d dt` rounds at 0.0156 m per step and drifts by meters over minutes.
+
+Follow-up work (shared carrier modes, base station and differential formulations, alternative solvers): see GNSS_PLAN.md.
