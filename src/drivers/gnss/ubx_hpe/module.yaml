@@ -137,6 +137,18 @@ parameters:
         max: 1
         default: 0
         reboot_required: true
+      UBX_HPE_RAWDEC:
+        description:
+          short: Decode raw observations and navigation bits
+          long: |
+            Decode RXM-RAWX into sensor_gnss_obs_epoch and RXM-SFRBX into sensor_gnss_nav_bits. Requires
+            UBX_HPE_DECODE. The receiver message rates are set by UBX_HPE_RAW and UBX_HPE_SFRBX.
+            Observation epochs are about 2.9 KB each.
+        type: int32
+        min: 0
+        max: 1
+        default: 0
+        reboot_required: true
       UBX_HPE_RELPOS:
         description:
           short: Publish NAV-RELPOSNED

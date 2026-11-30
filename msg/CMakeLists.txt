@@ -310,7 +310,15 @@ set(msg_files
 	versioned/Wind.msg
 )
 if(CONFIG_GPS_UBX_SPAN OR CONFIG_DRIVERS_GNSS_UBX_HPE)
-	list(APPEND msg_files SensorGnssSpectrum.msg)
+	list(APPEND msg_files
+		SensorGnssClock.msg
+		SensorGnssComms.msg
+		SensorGnssNavBits.msg
+		SensorGnssObsEpoch.msg
+		SensorGnssSecurity.msg
+		SensorGnssSpectrum.msg
+		SensorGnssSystem.msg
+	)
 endif()
 list(SORT msg_files)
 

@@ -510,6 +510,231 @@ TEST(UbxHpeDecode, UtcFromItow)
 	EXPECT_EQ(utc_from_itow(604799990, 2000000000, 10), 2000000000ull - 20000);
 }
 
+TEST(UbxHpeDecode, SecSigBands)
+{
+	std::vector<uint8_t> p(4 + 3 * 4, 0);
+	p[0] = 2;
+	p[1] = 0x01 | (2 << 1) | 0x08 | (1 << 4); // jam enabled, warning, spoof enabled, no spoofing
+	p[3] = 3;
+	put_u32(p, 4, 1575420);
+	put_u32(p, 8, 1227600 | (1u << 24));
+	put_u32(p, 12, 1176450);
+
+	sensor_gnss_security_s s {};
+	ASSERT_TRUE(decode_sec_sig_bands(p.data(), p.size(), s));
+	EXPECT_TRUE(s.jamming_detection_enabled);
+	EXPECT_EQ(s.jamming_state, sensor_gnss_security_s::STATE_WARNING);
+	EXPECT_EQ(s.spoofing_state, sensor_gnss_security_s::SPOOFING_STATE_OK);
+	ASSERT_EQ(s.count, 3);
+	EXPECT_EQ(s.total, 3);
+	EXPECT_EQ(s.center_frequency_khz[1], 1227600u);
+	EXPECT_FALSE(s.jammed[0]);
+	EXPECT_TRUE(s.jammed[1]);
+
+	// A claimed count larger than the payload only yields the entries present
+	p[3] = 10;
+	ASSERT_TRUE(decode_sec_sig_bands(p.data(), p.size(), s));
+	EXPECT_EQ(s.count, 3);
+	EXPECT_EQ(s.total, 10);
+}
+
+TEST(UbxHpeDecode, NavClock)
+{
+	std::vector<uint8_t> p(20, 0);
+	put_u32(p, 4, static_cast<uint32_t>(-1234));
+	put_u32(p, 8, 56);
+	put_u32(p, 12, 7);
+	put_u32(p, 16, 900);
+	sensor_gnss_clock_s c {};
+	ASSERT_TRUE(decode_nav_clock(p.data(), 20, c));
+	EXPECT_EQ(c.clock_bias_ns, -1234);
+	EXPECT_EQ(c.clock_drift_nsps, 56);
+	EXPECT_EQ(c.time_accuracy_ns, 7u);
+	EXPECT_EQ(c.frequency_accuracy_pps, 900u);
+	EXPECT_FALSE(decode_nav_clock(p.data(), 19, c));
+}
+
+TEST(UbxHpeDecode, MonSys)
+{
+	std::vector<uint8_t> p(24, 0);
+	p[0] = 1; p[1] = 2; p[2] = 30; p[3] = 40; p[4] = 50; p[5] = 60; p[6] = 7; p[7] = 8;
+	put_u32(p, 8, 3600);
+	put_u16(p, 12, 1); put_u16(p, 14, 2); put_u16(p, 16, 3);
+	sensor_gnss_system_s s {};
+	ASSERT_TRUE(decode_mon_sys(p.data(), 24, s));
+	EXPECT_EQ(s.boot_type, sensor_gnss_system_s::BOOT_TYPE_WATCHDOG);
+	EXPECT_EQ(s.cpu_load, 30);
+	EXPECT_EQ(s.mem_usage_max, 60);
+	EXPECT_EQ(s.io_usage_max, 8);
+	EXPECT_EQ(s.run_time_s, 3600u);
+	EXPECT_EQ(s.notice_count, 1);
+	EXPECT_EQ(s.warning_count, 2);
+	EXPECT_EQ(s.error_count, 3);
+	EXPECT_FALSE(decode_mon_sys(p.data(), 17, s));
+}
+
+TEST(UbxHpeDecode, MonComms)
+{
+	std::vector<uint8_t> p(8 + 2 * 40, 0);
+	p[1] = 2;
+	p[2] = 0x01 | (3 << 2); // alloc... mem error, output on UART2
+	p[4] = 0; p[5] = 5; p[6] = 0xff; p[7] = 0xff;
+
+	for (int n = 0; n < 2; ++n) {
+		const size_t o = 8 + n * 40;
+		put_u16(p, o, 0x0100 + n);
+		put_u16(p, o + 2, 11);
+		put_u32(p, o + 4, 1000 + n);
+		p[o + 8] = 5; p[o + 9] = 6;
+		put_u16(p, o + 10, 12);
+		put_u32(p, o + 12, 2000 + n);
+		p[o + 16] = 7; p[o + 17] = 8;
+		put_u16(p, o + 18, 9);
+		put_u16(p, o + 20, 100 + n); put_u16(p, o + 22, 200 + n);
+		put_u32(p, o + 36, 42 + n);
+	}
+
+	sensor_gnss_comms_s c {};
+	ASSERT_TRUE(decode_mon_comms(p.data(), p.size(), c));
+	EXPECT_EQ(c.count, 2);
+	EXPECT_EQ(c.tx_errors, 1);
+	EXPECT_EQ(c.output_port, sensor_gnss_comms_s::OUTPUT_PORT_UART2);
+	EXPECT_EQ(c.protocol_id[1], 5);
+	EXPECT_EQ(c.port_id[1], 0x0101);
+	EXPECT_EQ(c.tx_bytes[1], 1001u);
+	EXPECT_EQ(c.rx_bytes[0], 2000u);
+	EXPECT_EQ(c.rx_peak_usage[0], 8);
+	EXPECT_EQ(c.messages[4], 101);
+	EXPECT_EQ(c.messages[5], 201);
+	EXPECT_EQ(c.skipped_bytes[1], 43u);
+	EXPECT_FALSE(decode_mon_comms(p.data(), p.size() - 1, c));
+}
+
+namespace
+{
+
+void put_f64(std::vector<uint8_t> &v, size_t off, double x)
+{
+	uint64_t u;
+	memcpy(&u, &x, 8);
+	put_u32(v, off, static_cast<uint32_t>(u));
+	put_u32(v, off + 4, static_cast<uint32_t>(u >> 32));
+}
+
+void put_f32(std::vector<uint8_t> &v, size_t off, float x)
+{
+	uint32_t u;
+	memcpy(&u, &x, 4);
+	put_u32(v, off, u);
+}
+
+} // namespace
+
+TEST(UbxHpeDecode, RxmRawx)
+{
+	std::vector<uint8_t> p(16 + 2 * 32, 0);
+	put_f64(p, 0, 345600.25);
+	put_u16(p, 8, 2400);
+	p[10] = 18;
+	p[11] = 2;
+	p[12] = 0x01; // leap seconds known
+	p[13] = 1;
+
+	// GPS L1 with everything valid
+	size_t o = 16;
+	put_f64(p, o, 22000000.5);
+	put_f64(p, o + 8, 115000000.25);
+	put_f32(p, o + 16, -1234.5f);
+	p[o + 20] = 0; p[o + 21] = 12; p[o + 22] = 0; p[o + 23] = 0;
+	put_u16(p, o + 24, 64500);
+	p[o + 26] = 45;
+	p[o + 27] = 3;    // 0.01 * 2^3 = 0.08 m
+	p[o + 28] = 5;    // 0.004 * 5 = 0.02 cycles
+	p[o + 29] = 2;    // 0.002 * 4 = 0.008 Hz
+	p[o + 30] = 0x0f; // pr, cp, half cycle valid, half cycle subtracted
+
+	// GLONASS slot k = -2, carrier phase invalid
+	o += 32;
+	put_f64(p, o, 21000000.0);
+	put_f64(p, o + 8, 99.0);
+	put_f32(p, o + 16, 10.f);
+	p[o + 20] = 6; p[o + 21] = 3; p[o + 22] = 0; p[o + 23] = 5; // freqId = k + 7
+	p[o + 26] = 33;
+	p[o + 28] = 0x0f;
+	p[o + 30] = 0x01;
+
+	sensor_gnss_obs_epoch_s e {};
+	ASSERT_TRUE(decode_rxm_rawx(p.data(), p.size(), e));
+	EXPECT_EQ(e.num_obs, 2);
+	EXPECT_FALSE(e.truncated);
+	EXPECT_EQ(e.gps_week, 2400);
+	EXPECT_EQ(e.leap_seconds, 18);
+	EXPECT_NEAR(e.tow_s, 345600.25, 1e-9);
+	EXPECT_EQ(e.sv_id[0], 12);
+	EXPECT_DOUBLE_EQ(e.pseudorange_m[0], 22000000.5);
+	EXPECT_DOUBLE_EQ(e.carrier_phase_cycles[0], 115000000.25);
+	EXPECT_FLOAT_EQ(e.doppler_hz[0], -1234.5f);
+	EXPECT_EQ(e.locktime_ms[0], 64500);
+	EXPECT_FLOAT_EQ(e.cno_dbhz[0], 45.f);
+	EXPECT_NEAR(e.pseudorange_std_m[0], 0.08f, 1e-6);
+	EXPECT_NEAR(e.carrier_phase_std_cycles[0], 0.02f, 1e-6);
+	EXPECT_NEAR(e.doppler_std_hz[0], 0.008f, 1e-6);
+	EXPECT_EQ(e.flags[0], 1 | 2 | 4 | 8 | 16);
+	EXPECT_EQ(e.freq_id[0], 0);
+
+	EXPECT_EQ(e.freq_id[1], -2);
+	EXPECT_TRUE(std::isnan(e.carrier_phase_cycles[1]));
+	EXPECT_TRUE(std::isnan(e.carrier_phase_std_cycles[1]));
+	EXPECT_EQ(e.flags[1], 1 | 4);
+
+	p[12] = 0; // leap seconds unknown
+	ASSERT_TRUE(decode_rxm_rawx(p.data(), p.size(), e));
+	EXPECT_EQ(e.leap_seconds, sensor_gnss_obs_epoch_s::LEAP_SECONDS_UNKNOWN);
+
+	EXPECT_FALSE(decode_rxm_rawx(p.data(), p.size() - 1, e));
+}
+
+TEST(UbxHpeDecode, RxmRawxTruncated)
+{
+	const unsigned n = 70;
+	std::vector<uint8_t> p(16 + n * 32, 0);
+	p[11] = n;
+
+	for (unsigned i = 0; i < n; ++i) { p[16 + i * 32 + 21] = i + 1; }
+
+	sensor_gnss_obs_epoch_s e {};
+	ASSERT_TRUE(decode_rxm_rawx(p.data(), p.size(), e));
+	EXPECT_EQ(e.num_obs, sensor_gnss_obs_epoch_s::MAX_OBS);
+	EXPECT_TRUE(e.truncated);
+	EXPECT_EQ(e.sv_id[63], 64);
+}
+
+TEST(UbxHpeDecode, RxmSfrbx)
+{
+	std::vector<uint8_t> p(8 + 10 * 4, 0);
+	p[0] = 6; p[1] = 4; p[2] = 0; p[3] = 9; p[4] = 10; p[5] = 17; p[6] = 2;
+
+	for (int i = 0; i < 10; ++i) { put_u32(p, 8 + 4 * i, 0xa0000000u + i); }
+
+	sensor_gnss_nav_bits_s b {};
+	ASSERT_TRUE(decode_rxm_sfrbx(p.data(), p.size(), b));
+	EXPECT_EQ(b.gnss_id, 6);
+	EXPECT_EQ(b.sv_id, 4);
+	EXPECT_EQ(b.freq_id, 2);
+	EXPECT_EQ(b.channel, 17);
+	EXPECT_EQ(b.num_words, 10);
+	EXPECT_EQ(b.words[9], 0xa0000009u);
+	EXPECT_FALSE(decode_rxm_sfrbx(p.data(), p.size() - 4, b));
+
+	// 16 word signals fit
+	std::vector<uint8_t> q(8 + 16 * 4, 0);
+	q[4] = 16;
+	put_u32(q, 8 + 15 * 4, 77);
+	ASSERT_TRUE(decode_rxm_sfrbx(q.data(), q.size(), b));
+	EXPECT_EQ(b.num_words, 16);
+	EXPECT_EQ(b.words[15], 77u);
+}
+
 TEST(UbxHpeDecode, UtcConversion)
 {
 	EXPECT_EQ(utc_to_usec(1970, 1, 1, 0, 0, 0, 0), 0u);

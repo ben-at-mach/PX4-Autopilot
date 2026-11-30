@@ -53,6 +53,9 @@ inline uint32_t rd_u32(const uint8_t *p)
 }
 inline int32_t rd_i32(const uint8_t *p) { return static_cast<int32_t>(rd_u32(p)); }
 
+inline uint32_t min_u32(uint32_t a, uint32_t b) { return a < b ? a : b; }
+inline uint8_t min_u8(uint8_t a, uint8_t b) { return a < b ? a : b; }
+
 constexpr uint16_t kNavPvtSize = 92;
 constexpr uint16_t kNavDopSize = 18;
 constexpr uint16_t kNavRelPosNedSize = 64;
@@ -450,6 +453,234 @@ bool decode_sec_sig(const uint8_t *p, uint16_t length, SecSigInfo &info)
 		// 0 unknown, 1 no jamming, 2 jamming indicated. sensor_gnss only alerts on DETECTED
 		const uint8_t jam_state = (flags >> 1) & 0x03;
 		info.jamming_state = jam_state >= 2 ? sensor_gnss_s::JAMMING_STATE_DETECTED : jam_state;
+	}
+
+	return true;
+}
+
+bool decode_sec_sig_bands(const uint8_t *p, uint16_t length, sensor_gnss_security_s &sec)
+{
+	if (length < 4) {
+		return false;
+	}
+
+	sec = {};
+	SecSigInfo info;
+
+	if (!decode_sec_sig(p, length, info)) {
+		return false;
+	}
+
+	sec.jamming_detection_enabled = info.jamming_known;
+	sec.spoofing_detection_enabled = info.spoofing_known;
+
+	if (p[0] == 1) {
+		// Version 1 has no sigSecFlags and no jam list
+		sec.jamming_state = info.jamming_known ? (info.jamming_state == sensor_gnss_s::JAMMING_STATE_DETECTED ?
+				    sensor_gnss_security_s::STATE_WARNING : sensor_gnss_security_s::STATE_OK) :
+				    sensor_gnss_security_s::STATE_UNKNOWN;
+		return true;
+	}
+
+	const uint8_t jam_state = (p[1] >> 1) & 0x03;
+	sec.jamming_state = jam_state <= sensor_gnss_security_s::STATE_WARNING ? jam_state :
+			    sensor_gnss_security_s::STATE_UNKNOWN;
+	sec.spoofing_state = (p[1] >> 4) & 0x07;
+
+	const uint8_t num = p[3];
+	const uint8_t available = static_cast<uint8_t>(min_u32(num, (length - 4u) / 4u));
+	sec.total = num;
+	sec.count = min_u8(available, sensor_gnss_security_s::BANDS_MAX);
+
+	for (uint8_t i = 0; i < sec.count; ++i) {
+		const uint32_t v = rd_u32(p + 4 + 4 * i);
+		sec.center_frequency_khz[i] = v & 0x00ffffffu;
+		sec.jammed[i] = (v >> 24) & 1u;
+	}
+
+	return true;
+}
+
+bool decode_nav_clock(const uint8_t *p, uint16_t length, sensor_gnss_clock_s &clock)
+{
+	if (length < 20) {
+		return false;
+	}
+
+	clock = {};
+	clock.clock_bias_ns = rd_i32(p + 4);
+	clock.clock_drift_nsps = rd_i32(p + 8);
+	clock.time_accuracy_ns = rd_u32(p + 12);
+	clock.frequency_accuracy_pps = rd_u32(p + 16);
+	return true;
+}
+
+bool decode_mon_sys(const uint8_t *p, uint16_t length, sensor_gnss_system_s &sys)
+{
+	if (length < 18) {
+		return false;
+	}
+
+	sys = {};
+	sys.boot_type = p[1];
+	sys.cpu_load = p[2];
+	sys.cpu_load_max = p[3];
+	sys.mem_usage = p[4];
+	sys.mem_usage_max = p[5];
+	sys.io_usage = p[6];
+	sys.io_usage_max = p[7];
+	sys.run_time_s = rd_u32(p + 8);
+	sys.notice_count = rd_u16(p + 12);
+	sys.warning_count = rd_u16(p + 14);
+	sys.error_count = rd_u16(p + 16);
+	return true;
+}
+
+bool decode_mon_comms(const uint8_t *p, uint16_t length, sensor_gnss_comms_s &comms)
+{
+	constexpr uint16_t kHeader = 8;
+	constexpr uint16_t kEntry = 40;
+
+	if (length < kHeader) {
+		return false;
+	}
+
+	comms = {};
+	const uint8_t n_ports = p[1];
+
+	if (length < kHeader + n_ports * kEntry) {
+		return false;
+	}
+
+	comms.tx_errors = p[2] & 0x03;
+	comms.output_port = (p[2] >> 2) & 0x07;
+	memcpy(comms.protocol_id, p + 4, sizeof(comms.protocol_id));
+	comms.count = min_u8(n_ports, sensor_gnss_comms_s::PORTS_MAX);
+
+	for (uint8_t i = 0; i < comms.count; ++i) {
+		const uint8_t *e = p + kHeader + i * kEntry;
+		comms.port_id[i] = rd_u16(e);
+		comms.tx_pending[i] = rd_u16(e + 2);
+		comms.tx_bytes[i] = rd_u32(e + 4);
+		comms.tx_usage[i] = e[8];
+		comms.tx_peak_usage[i] = e[9];
+		comms.rx_pending[i] = rd_u16(e + 10);
+		comms.rx_bytes[i] = rd_u32(e + 12);
+		comms.rx_usage[i] = e[16];
+		comms.rx_peak_usage[i] = e[17];
+		comms.overrun_errors[i] = rd_u16(e + 18);
+
+		for (uint8_t k = 0; k < 4; ++k) {
+			comms.messages[i * 4 + k] = rd_u16(e + 20 + 2 * k);
+		}
+
+		comms.skipped_bytes[i] = rd_u32(e + 36);
+	}
+
+	return true;
+}
+
+namespace
+{
+
+constexpr uint8_t kGnssIdGlonass = 6;
+
+inline double rd_f64(const uint8_t *p)
+{
+	uint64_t v = static_cast<uint64_t>(rd_u32(p)) | (static_cast<uint64_t>(rd_u32(p + 4)) << 32);
+	double d;
+	memcpy(&d, &v, sizeof(d));
+	return d;
+}
+
+inline float rd_f32(const uint8_t *p)
+{
+	uint32_t v = rd_u32(p);
+	float f;
+	memcpy(&f, &v, sizeof(f));
+	return f;
+}
+
+} // namespace
+
+bool decode_rxm_rawx(const uint8_t *p, uint16_t length, sensor_gnss_obs_epoch_s &epoch)
+{
+	constexpr uint16_t kHeader = 16;
+	constexpr uint16_t kEntry = 32;
+
+	if (length < kHeader) {
+		return false;
+	}
+
+	const uint8_t num_meas = p[11];
+
+	if (length < kHeader + num_meas * kEntry) {
+		return false;
+	}
+
+	memset(&epoch, 0, sizeof(epoch));
+	epoch.time_system = sensor_gnss_obs_epoch_s::TIME_SYSTEM_GPS;
+	epoch.tow_s = rd_f64(p);
+	epoch.gps_week = rd_u16(p + 8);
+	epoch.receiver_status = p[12];
+	epoch.leap_seconds = (p[12] & 0x01) ? static_cast<int8_t>(p[10]) : sensor_gnss_obs_epoch_s::LEAP_SECONDS_UNKNOWN;
+	epoch.num_obs = min_u8(num_meas, sensor_gnss_obs_epoch_s::MAX_OBS);
+	epoch.truncated = num_meas > sensor_gnss_obs_epoch_s::MAX_OBS;
+
+	for (uint8_t i = 0; i < epoch.num_obs; ++i) {
+		const uint8_t *e = p + kHeader + i * kEntry;
+		const uint8_t trk = e[30];
+		const uint8_t cp_std = e[28] & 0x0f;
+		uint16_t flags = sensor_gnss_obs_epoch_s::FLAG_DOPPLER_VALID;
+
+		if (trk & 0x01) { flags |= sensor_gnss_obs_epoch_s::FLAG_PSEUDORANGE_VALID; }
+
+		if (trk & 0x02) { flags |= sensor_gnss_obs_epoch_s::FLAG_CARRIER_PHASE_VALID; }
+
+		if (trk & 0x04) { flags |= sensor_gnss_obs_epoch_s::FLAG_HALF_CYCLE_VALID; }
+
+		if (trk & 0x08) { flags |= sensor_gnss_obs_epoch_s::FLAG_HALF_CYCLE_SUBTRACTED; }
+
+		epoch.gnss_id[i] = e[20];
+		epoch.sv_id[i] = e[21];
+		epoch.sig_id[i] = e[22];
+		epoch.freq_id[i] = (e[20] == kGnssIdGlonass) ? static_cast<int8_t>(e[23]) - 7 : 0;
+		epoch.pseudorange_m[i] = (trk & 0x01) ? rd_f64(e) : static_cast<double>(NAN);
+		epoch.carrier_phase_cycles[i] = (trk & 0x02) ? rd_f64(e + 8) : static_cast<double>(NAN);
+		epoch.doppler_hz[i] = rd_f32(e + 16);
+		epoch.cno_dbhz[i] = e[26];
+		epoch.pseudorange_std_m[i] = 0.01f * static_cast<float>(1u << (e[27] & 0x0f));
+		epoch.carrier_phase_std_cycles[i] = (cp_std == 0x0f) ? NAN : 0.004f * cp_std;
+		epoch.doppler_std_hz[i] = 0.002f * static_cast<float>(1u << (e[29] & 0x0f));
+		epoch.locktime_ms[i] = rd_u16(e + 24);
+		epoch.flags[i] = flags;
+	}
+
+	return true;
+}
+
+bool decode_rxm_sfrbx(const uint8_t *p, uint16_t length, sensor_gnss_nav_bits_s &bits)
+{
+	if (length < 8) {
+		return false;
+	}
+
+	const uint8_t num_words = p[4];
+
+	if (length < 8 + num_words * 4) {
+		return false;
+	}
+
+	bits = {};
+	bits.gnss_id = p[0];
+	bits.sv_id = p[1];
+	bits.sig_id = p[2];
+	bits.freq_id = (p[0] == kGnssIdGlonass) ? static_cast<int8_t>(p[3]) - 7 : 0;
+	bits.channel = p[5];
+	bits.num_words = min_u8(num_words, sensor_gnss_nav_bits_s::MAX_WORDS);
+
+	for (uint8_t i = 0; i < bits.num_words; ++i) {
+		bits.words[i] = rd_u32(p + 8 + 4 * i);
 	}
 
 	return true;
