@@ -52,6 +52,8 @@ static constexpr uint32_t CFG_RATE_TIMEREF = 0x20210003;
 // a port-specific offset, matching PX4's generic u-blox driver convention.
 static constexpr uint32_t MSGOUT_UBX_NAV_PVT_I2C = 0x20910006;
 static constexpr uint32_t MSGOUT_UBX_NAV_DOP_I2C = 0x20910038;
+static constexpr uint32_t MSGOUT_UBX_NAV_HPPOSLLH_I2C = 0x20910033;
+static constexpr uint32_t MSGOUT_UBX_SEC_SIG_I2C = 0x20910634;
 static constexpr uint32_t MSGOUT_UBX_NAV_SAT_I2C = 0x20910015;
 static constexpr uint32_t MSGOUT_UBX_NAV_STATUS_I2C = 0x2091001a;
 static constexpr uint32_t MSGOUT_UBX_NAV_CLOCK_I2C = 0x20910065;

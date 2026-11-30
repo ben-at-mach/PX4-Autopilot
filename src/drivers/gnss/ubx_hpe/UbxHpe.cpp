@@ -169,6 +169,12 @@ private:
 	static void handle_ubx_trampoline(void *context, uint8_t msg_class, uint8_t msg_id, const uint8_t *payload,
 					  uint16_t length);
 	void handle_nav_pvt(const uint8_t *payload, uint16_t length);
+	void handle_nav_hpposllh(const uint8_t *payload, uint16_t length);
+	void handle_nav_status(const uint8_t *payload, uint16_t length);
+	void handle_sec_sig(const uint8_t *payload, uint16_t length);
+	void handle_rxm_cor(const uint8_t *payload, uint16_t length);
+	void publish_pending_gnss();
+	void flush_stale_gnss(hrt_abstime now);
 	void handle_mon_rf(const uint8_t *payload, uint16_t length);
 	void handle_mon_span(const uint8_t *payload, uint16_t length);
 	void handle_nav_sat(const uint8_t *payload, uint16_t length);
@@ -232,6 +238,17 @@ private:
 	hrt_abstime _sample_time {0};
 	ubx_hpe::FrameParser _frame_parser {};
 	sensor_gnss_s _gnss {};
+	// A NAV-PVT sample is held until the NAV-HPPOSLLH of the same epoch refines its position, or until
+	// kHpWait passes. It is published at once when no NAV-HPPOSLLH was seen recently.
+	static constexpr hrt_abstime kHpWait = 30_ms;
+	static constexpr hrt_abstime kHpSeenTimeout = 2_s;
+	bool _pending_gnss {false};
+	uint32_t _pending_itow {0};
+	hrt_abstime _pending_time {0};
+	hrt_abstime _pending_sample_time {0};
+	hrt_abstime _hp_seen_time {0};
+	bool _got_sec_sig_jamming {false};
+	bool _got_sec_sig_spoofing {false};
 	float _hdop {NAN};
 	float _vdop {NAN};
 	uint32_t _span_center[ubx_hpe::kMaxRfBlocks] {};
@@ -685,6 +702,10 @@ bool UbxHpe::configure_message_rates()
 			 _sol_rate)
 	       && append_u8(payload, sizeof(payload), offset, msgout_key_for_port(cfg_key::MSGOUT_UBX_NAV_DOP_I2C, port),
 			    _sol_rate)
+	       && append_u8(payload, sizeof(payload), offset, msgout_key_for_port(cfg_key::MSGOUT_UBX_NAV_HPPOSLLH_I2C, port),
+			    _sol_rate)
+	       && append_u8(payload, sizeof(payload), offset, msgout_key_for_port(cfg_key::MSGOUT_UBX_SEC_SIG_I2C, port),
+			    _stat_rate)
 	       && append_u8(payload, sizeof(payload), offset, msgout_key_for_port(cfg_key::MSGOUT_UBX_NAV_RELPOSNED_I2C, port),
 			    _sol_rate)
 	       && append_u8(payload, sizeof(payload), offset, msgout_key_for_port(cfg_key::MSGOUT_UBX_RXM_RAWX_I2C, port),
@@ -959,6 +980,10 @@ void UbxHpe::run()
 				_last_stale_warn_time = now;
 			}
 
+			if (_decode) {
+				flush_stale_gnss(now);
+			}
+
 			sync_log_file(false);
 			perf_end(_cycle_perf);
 			continue;
@@ -1008,6 +1033,7 @@ void UbxHpe::run()
 
 		if (_decode) {
 			process_ubx(buffer, bytes_read);
+			flush_stale_gnss(hrt_absolute_time());
 		}
 
 		sync_log_file(false);
@@ -1172,7 +1198,21 @@ void UbxHpe::handle_ubx(uint8_t msg_class, uint8_t msg_id, const uint8_t *payloa
 
 		case ubx_hpe::kIdNavSig: handle_nav_sig(payload, length); return;
 
+		case ubx_hpe::kIdNavHpPosLlh: handle_nav_hpposllh(payload, length); return;
+
+		case ubx_hpe::kIdNavStatus: handle_nav_status(payload, length); return;
+
 		default: break;
+		}
+
+	} else if (msg_class == ubx_hpe::kClassRxm) {
+		if (msg_id == ubx_hpe::kIdRxmCor) {
+			handle_rxm_cor(payload, length);
+		}
+
+	} else if (msg_class == ubx_hpe::kClassSec) {
+		if (msg_id == ubx_hpe::kIdSecSig) {
+			handle_sec_sig(payload, length);
 		}
 
 	} else if (msg_class == ubx_hpe::kClassMon) {
@@ -1191,20 +1231,114 @@ void UbxHpe::handle_ubx(uint8_t msg_class, uint8_t msg_id, const uint8_t *payloa
 
 void UbxHpe::handle_nav_pvt(const uint8_t *payload, uint16_t length)
 {
-	// The RF-derived fields in _gnss are kept from the last MON-RF, so decode over the previous sample
-	if (!ubx_hpe::decode_nav_pvt(payload, length, _gnss)) {
+	// A previous sample still waiting for its NAV-HPPOSLLH will not get one anymore
+	publish_pending_gnss();
+
+	uint32_t itow = 0;
+
+	// The RF, status and corrections fields in _gnss are kept from their last message, so decode over the previous sample
+	if (!ubx_hpe::nav_pvt_itow(payload, length, itow) || !ubx_hpe::decode_nav_pvt(payload, length, _gnss)) {
 		++_decode_errors;
 		return;
 	}
 
+	_pending_gnss = true;
+	_pending_itow = itow;
+	_pending_time = hrt_absolute_time();
+	_pending_sample_time = _sample_time;
+
+	const bool hp_expected = _hp_seen_time != 0 && _pending_time - _hp_seen_time < kHpSeenTimeout;
+
+	if (!hp_expected) {
+		publish_pending_gnss();
+	}
+}
+
+void UbxHpe::handle_nav_hpposllh(const uint8_t *payload, uint16_t length)
+{
+	uint32_t itow = 0;
+	bool applied = false;
+	sensor_gnss_s refined = _gnss;
+
+	if (!ubx_hpe::decode_nav_hpposllh(payload, length, refined, itow, applied)) {
+		++_decode_errors;
+		return;
+	}
+
+	_hp_seen_time = hrt_absolute_time();
+
+	if (_pending_gnss && itow == _pending_itow) {
+		if (applied) {
+			_gnss = refined;
+		}
+
+		publish_pending_gnss();
+	}
+}
+
+void UbxHpe::publish_pending_gnss()
+{
+	if (!_pending_gnss) {
+		return;
+	}
+
+	_pending_gnss = false;
 	_gnss.timestamp = hrt_absolute_time();
-	_gnss.timestamp_sample = _sample_time;
+	_gnss.timestamp_sample = _pending_sample_time;
 	_gnss.timestamp_time_relative = 0;
 	_gnss.device_id = _device_id;
 	_gnss.hdop = _hdop;
 	_gnss.vdop = _vdop;
 	_sensor_gnss_pub.publish(_gnss);
 	++_pvt_count;
+}
+
+void UbxHpe::flush_stale_gnss(hrt_abstime now)
+{
+	if (_pending_gnss && now - _pending_time > kHpWait) {
+		publish_pending_gnss();
+	}
+}
+
+void UbxHpe::handle_nav_status(const uint8_t *payload, uint16_t length)
+{
+	uint8_t spoofing_state = 0;
+
+	if (!ubx_hpe::decode_nav_status(payload, length, spoofing_state)) {
+		++_decode_errors;
+		return;
+	}
+
+	// SEC-SIG distinguishes suspected from detected spoofing, so it wins once the receiver reports it
+	if (!_got_sec_sig_spoofing) {
+		_gnss.spoofing_state = spoofing_state;
+	}
+}
+
+void UbxHpe::handle_sec_sig(const uint8_t *payload, uint16_t length)
+{
+	ubx_hpe::SecSigInfo info;
+
+	if (!ubx_hpe::decode_sec_sig(payload, length, info)) {
+		++_decode_errors;
+		return;
+	}
+
+	// MON-RF jammingState is always 0 on receivers that send SEC-SIG v2 or later
+	_got_sec_sig_jamming = true;
+	_gnss.jamming_state = info.jamming_known ? info.jamming_state : sensor_gnss_s::JAMMING_STATE_UNKNOWN;
+
+	if (info.spoofing_known) {
+		_got_sec_sig_spoofing = true;
+		_gnss.spoofing_state = info.spoofing_state;
+	}
+}
+
+void UbxHpe::handle_rxm_cor(const uint8_t *payload, uint16_t length)
+{
+	if (!ubx_hpe::decode_rxm_cor(payload, length, _gnss)) {
+		++_decode_errors;
+	}
 }
 
 void UbxHpe::handle_mon_rf(const uint8_t *payload, uint16_t length)
@@ -1250,7 +1384,10 @@ void UbxHpe::handle_mon_rf(const uint8_t *payload, uint16_t length)
 		// Noise and AGC follow block 0 as in the generic GPS driver, jamming reports the worst block
 		_gnss.noise = blocks[0].noise_per_ms;
 		_gnss.automatic_gain_control = blocks[0].automatic_gain_control;
-		_gnss.jamming_state = worst_state;
+		if (!_got_sec_sig_jamming) {
+			_gnss.jamming_state = worst_state;
+		}
+
 		_gnss.jamming_indicator = worst_indicator;
 	}
 }

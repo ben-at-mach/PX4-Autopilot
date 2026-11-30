@@ -471,7 +471,8 @@ With `UBX_HPE_DECODE=1` the driver also parses the receiver stream (after the by
 
 | UBX message | Topic |
 | --- | --- |
-| NAV-PVT, NAV-DOP | `sensor_gnss` (one sample per NAV-PVT; HDOP/VDOP from the latest NAV-DOP) |
+| NAV-PVT, NAV-DOP, NAV-HPPOSLLH | `sensor_gnss`. One sample per NAV-PVT, held up to 30 ms for the NAV-HPPOSLLH of the same epoch (published at once if none was seen in the last 2 s). HDOP/VDOP from the latest NAV-DOP |
+| NAV-STATUS, SEC-SIG, RXM-COR | `sensor_gnss` spoofing, jamming and corrections fields. SEC-SIG takes over jamming (and spoofing, v2+) once seen, because MON-RF jammingState is always 0 on those receivers |
 | MON-RF | `sensor_gnss_rf_block0..2`, plus noise, AGC and worst-case jamming in `sensor_gnss` |
 | MON-SPAN | `sensor_gnss_spectrum_block0..2` |
 | NAV-SAT | `satellite_info` (used satellites first, 40 max) |
@@ -479,4 +480,4 @@ With `UBX_HPE_DECODE=1` the driver also parses the receiver stream (after the by
 
 `vehicle_gnss` is published by the sensors module from `sensor_gnss`, not by this driver. Parsing lives in `UbxHpeParser.*` with no dependency on the module class and is covered by `UbxHpeParserTest.cpp`.
 
-Not decoded yet: NAV-STATUS (spoofing state), SEC-SIG, NAV-HPPOSLLH, NAV-RELPOSNED, RXM-COR.
+Not decoded yet: NAV-RELPOSNED, the SEC-SIG per-frequency jam list, NAV-CLOCK, MON-SYS and MON-COMMS.

@@ -55,6 +55,8 @@ inline int32_t rd_i32(const uint8_t *p) { return static_cast<int32_t>(rd_u32(p))
 
 constexpr uint16_t kNavPvtSize = 92;
 constexpr uint16_t kNavDopSize = 18;
+constexpr uint16_t kNavHpPosLlhSize = 36;
+constexpr uint16_t kNavStatusSize = 16;
 constexpr uint16_t kHeaderSize = 4;
 constexpr uint16_t kNavSatHeader = 8;
 constexpr uint16_t kNavSatEntry = 12;
@@ -246,6 +248,119 @@ bool decode_nav_pvt(const uint8_t *p, uint16_t length, sensor_gnss_s &gnss)
 		gnss.time_utc_usec = 0;
 	}
 
+	return true;
+}
+
+bool nav_pvt_itow(const uint8_t *p, uint16_t length, uint32_t &itow)
+{
+	if (length < kNavPvtSize) {
+		return false;
+	}
+
+	itow = rd_u32(p);
+	return true;
+}
+
+bool decode_nav_hpposllh(const uint8_t *p, uint16_t length, sensor_gnss_s &gnss, uint32_t &itow, bool &applied)
+{
+	applied = false;
+
+	if (length < kNavHpPosLlhSize) {
+		return false;
+	}
+
+	itow = rd_u32(p + 4);
+
+	if (p[3] & 0x01) { // invalidLlh
+		return true;
+	}
+
+	gnss.longitude = rd_i32(p + 8) * 1e-7 + static_cast<int8_t>(p[24]) * 1e-9;
+	gnss.latitude = rd_i32(p + 12) * 1e-7 + static_cast<int8_t>(p[25]) * 1e-9;
+	gnss.altitude_ellipsoid = rd_i32(p + 16) * 1e-3 + static_cast<int8_t>(p[26]) * 1e-4;
+	gnss.altitude_msl = rd_i32(p + 20) * 1e-3 + static_cast<int8_t>(p[27]) * 1e-4;
+	gnss.eph = static_cast<float>(rd_u32(p + 28)) * 1e-4f;
+	gnss.epv = static_cast<float>(rd_u32(p + 32)) * 1e-4f;
+	applied = true;
+	return true;
+}
+
+bool decode_nav_status(const uint8_t *p, uint16_t length, uint8_t &spoofing_state)
+{
+	if (length < kNavStatusSize) {
+		return false;
+	}
+
+	spoofing_state = (p[7] >> 3) & 0x03; // flags2 spoofDetState
+	return true;
+}
+
+bool decode_sec_sig(const uint8_t *p, uint16_t length, SecSigInfo &info)
+{
+	if (length < 4) {
+		return false;
+	}
+
+	info = {};
+	const uint8_t version = p[0];
+	uint8_t flags;
+
+	if (version == 1) {
+		if (length < 5) {
+			return false;
+		}
+
+		flags = p[4]; // jamFlags, version 1 has no spoofing state in this byte
+
+	} else {
+		flags = p[1]; // sigSecFlags
+		info.spoofing_known = (flags & 0x08) != 0;
+		info.spoofing_state = (flags >> 4) & 0x07;
+
+		if (info.spoofing_state > sensor_gnss_s::SPOOFING_STATE_DETECTED) {
+			info.spoofing_state = sensor_gnss_s::SPOOFING_STATE_UNKNOWN;
+		}
+	}
+
+	info.jamming_known = (flags & 0x01) != 0;
+
+	if (info.jamming_known) {
+		// 0 unknown, 1 no jamming, 2 jamming indicated. sensor_gnss only alerts on DETECTED
+		const uint8_t jam_state = (flags >> 1) & 0x03;
+		info.jamming_state = jam_state >= 2 ? sensor_gnss_s::JAMMING_STATE_DETECTED : jam_state;
+	}
+
+	return true;
+}
+
+bool decode_rxm_cor(const uint8_t *p, uint16_t length, sensor_gnss_s &gnss)
+{
+	if (length < 8) {
+		return false;
+	}
+
+	const uint32_t status = rd_u32(p + 4);
+	uint8_t protocol = sensor_gnss_s::CORRECTIONS_PROTOCOL_UNKNOWN;
+
+	switch (status & 0x1f) {
+	case 1: protocol = sensor_gnss_s::CORRECTIONS_PROTOCOL_RTCM3; break;
+
+	case 2: protocol = sensor_gnss_s::CORRECTIONS_PROTOCOL_SPARTN; break;
+
+	case 5: protocol = sensor_gnss_s::CORRECTIONS_PROTOCOL_HAS; break;
+
+	case 29: protocol = sensor_gnss_s::CORRECTIONS_PROTOCOL_PMP; break;
+
+	case 30: protocol = sensor_gnss_s::CORRECTIONS_PROTOCOL_QZSS_L6; break;
+
+	default: break;
+	}
+
+	gnss.corrections_protocol = protocol;
+	gnss.corrections_crc_failed = ((status >> 5) & 0x03) == 2; // errStatus: 2 erroneous
+	const uint8_t used = (status >> 7) & 0x03; // msgUsed: 0 unknown, 1 not used, 2 used
+	gnss.corrections_msg_used = used <= sensor_gnss_s::CORRECTIONS_MSG_USED_USED ? used :
+				    sensor_gnss_s::CORRECTIONS_MSG_USED_UNKNOWN;
 	return true;
 }
 

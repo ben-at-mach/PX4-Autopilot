@@ -47,7 +47,13 @@ namespace ubx_hpe
 
 static constexpr uint8_t kClassNav = 0x01;
 static constexpr uint8_t kClassMon = 0x0a;
+static constexpr uint8_t kClassRxm = 0x02;
+static constexpr uint8_t kClassSec = 0x27;
 static constexpr uint8_t kIdNavPvt = 0x07;
+static constexpr uint8_t kIdNavStatus = 0x03;
+static constexpr uint8_t kIdNavHpPosLlh = 0x14;
+static constexpr uint8_t kIdRxmCor = 0x34;
+static constexpr uint8_t kIdSecSig = 0x09;
 static constexpr uint8_t kIdNavDop = 0x04;
 static constexpr uint8_t kIdNavSat = 0x35;
 static constexpr uint8_t kIdNavSig = 0x43;
@@ -100,6 +106,31 @@ private:
 
 /** Fills the navigation fields of a sensor_gnss sample. Leaves timestamps, device_id, DOP and RF-derived fields to the caller. */
 bool decode_nav_pvt(const uint8_t *payload, uint16_t length, sensor_gnss_s &gnss);
+
+/** iTOW of a NAV-PVT payload, used to pair it with its NAV-HPPOSLLH. */
+bool nav_pvt_itow(const uint8_t *payload, uint16_t length, uint32_t &itow);
+
+/**
+ * High precision position (0.1 mm height, 1e-9 deg lat/lon). Replaces position and accuracy in gnss unless the
+ * receiver flags the position invalid, in which case applied is false and gnss is untouched.
+ */
+bool decode_nav_hpposllh(const uint8_t *payload, uint16_t length, sensor_gnss_s &gnss, uint32_t &itow, bool &applied);
+
+/** spoofDetState from NAV-STATUS flags2, in the sensor_gnss spoofing_state numbering (0 unknown, 1 ok, 2, 3). */
+bool decode_nav_status(const uint8_t *payload, uint16_t length, uint8_t &spoofing_state);
+
+struct SecSigInfo {
+	bool jamming_known {false};    // jamming detection is enabled
+	uint8_t jamming_state {0};     // sensor_gnss JAMMING_STATE
+	bool spoofing_known {false};   // spoofing detection is enabled (version 2 and later)
+	uint8_t spoofing_state {0};    // sensor_gnss SPOOFING_STATE
+};
+
+/** Jamming and spoofing summary from SEC-SIG. The per-frequency jam list is not decoded. */
+bool decode_sec_sig(const uint8_t *payload, uint16_t length, SecSigInfo &info);
+
+/** Protocol, error and usage state of the last correction message, into the sensor_gnss corrections_* fields. */
+bool decode_rxm_cor(const uint8_t *payload, uint16_t length, sensor_gnss_s &gnss);
 
 /** Horizontal, vertical and position DOP. */
 bool decode_nav_dop(const uint8_t *payload, uint16_t length, float &hdop, float &vdop, float &pdop);
