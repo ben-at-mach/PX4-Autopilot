@@ -536,8 +536,8 @@ int main(int argc, char **argv)
 	printf("\nposition error vs PPK (%zu epochs): horizontal median %.2f m, 95%% %.2f m; vertical median %.2f m, 95%% %.2f m\n", herr.size(),
 	       median(herr), percentile(herr, 0.95), median(verr), percentile(verr, 0.95));
 	printf("velocity error vs NAV-PVT: median %.3f m/s, 95%% %.3f m/s\n", median(verr_v), percentile(verr_v, 0.95));
-	printf("fused/rejected: pseudorange %u/%u, Doppler %u/%u, carrier %u/%u, dropped %u; healthy %d\n", c.pr_fused, c.pr_rejected, c.dop_fused,
-	       c.dop_rejected, c.cp_fused, c.cp_rejected, c.dropped, core.healthy());
+	printf("fused/rejected: pseudorange %u/%u, Doppler %u/%u, carrier %u/%u, delta phase %u/%u, dropped %u; healthy %d\n", c.pr_fused, c.pr_rejected, c.dop_fused,
+	       c.dop_rejected, c.cp_fused, c.cp_rejected, c.dp_fused, c.dp_rejected, c.dropped, core.healthy());
 
 	for (int i = 0; i < 3; i++) {
 		if (nis_cnt[i]) { printf("mean NIS %s: %.2f (1 expected for a consistent filter)\n", names[i], nis_sum[i] / nis_cnt[i]); }

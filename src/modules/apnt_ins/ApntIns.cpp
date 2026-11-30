@@ -804,7 +804,8 @@ void ApntIns::handleGnssObs(const sensor_gnss_obs_epoch_s &obs, hrt_abstime now)
 	[&](Source src, int sv, const UpdateResult & res) {
 		const uint8_t source = src == Source::Pseudorange ? apnt_ins_aid_source_s::SOURCE_GNSS_PSEUDORANGE
 				       : src == Source::Doppler ? apnt_ins_aid_source_s::SOURCE_GNSS_DOPPLER
-				       : apnt_ins_aid_source_s::SOURCE_GNSS_CARRIER;
+				       : src == Source::Carrier ? apnt_ins_aid_source_s::SOURCE_GNSS_CARRIER
+				       : apnt_ins_aid_source_s::SOURCE_GNSS_DELTA_PHASE;
 		publishAid(res, source, sv, delay, _last_imu_sample);
 	});
 
@@ -909,6 +910,8 @@ void ApntIns::publishState(hrt_abstime ts_sample)
 	s.n_gnss_dop_rejected = gc.dop_rejected;
 	s.n_gnss_cp_fused = gc.cp_fused;
 	s.n_gnss_cp_rejected = gc.cp_rejected;
+	s.n_gnss_dp_fused = gc.dp_fused;
+	s.n_gnss_dp_rejected = gc.dp_rejected;
 	s.n_gnss_dropped = gc.dropped;
 	s.init_position_source = _init_pos_used;
 	s.init_attitude_source = _init_att_used;
@@ -937,9 +940,10 @@ int ApntIns::print_status()
 	if (_param_gnss_en.get() > 0) {
 		const apnt_ins::gnss::Counters &gc = _gnss->counters();
 		PX4_INFO("GNSS: ephemerides %d, clock %s, ambiguities %d, pr %" PRIu32 "/%" PRIu32 ", doppler %" PRIu32 "/%" PRIu32
-			 ", carrier %" PRIu32 "/%" PRIu32 " (fused/rejected), dropped %" PRIu32, _gnss->healthyEphemerides(),
-			 _core.gnssClockSet() ? "set" : "not set", _core.activeSlots(), gc.pr_fused, gc.pr_rejected, gc.dop_fused,
-			 gc.dop_rejected, gc.cp_fused, gc.cp_rejected, gc.dropped);
+			 ", carrier %" PRIu32 "/%" PRIu32 ", delta phase %" PRIu32 "/%" PRIu32 " (fused/rejected), dropped %" PRIu32,
+			 _gnss->healthyEphemerides(), _core.gnssClockSet() ? "set" : "not set", _core.activeSlots(), gc.pr_fused,
+			 gc.pr_rejected, gc.dop_fused, gc.dop_rejected, gc.cp_fused, gc.cp_rejected, gc.dp_fused, gc.dp_rejected,
+			 gc.dropped);
 	}
 
 	return 0;

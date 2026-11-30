@@ -51,6 +51,8 @@ uint32 n_gnss_dop_fused         # [-]
 uint32 n_gnss_dop_rejected      # [-]
 uint32 n_gnss_cp_fused          # [-]
 uint32 n_gnss_cp_rejected       # [-]
+uint32 n_gnss_dp_fused          # [-]
+uint32 n_gnss_dp_rejected       # [-]
 uint32 n_gnss_dropped           # [-] GPS L1 C/A observations skipped (no ephemeris, low elevation, low C/N0, too late)
 
 uint8 init_position_source        # Source of the last initialization position and velocity: 0 EKF2, 1 Iridium APNT, 2 command line

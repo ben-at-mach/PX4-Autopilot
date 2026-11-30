@@ -267,7 +267,7 @@ public:
 	{
 		_pos = pos; _vel = vel; _R = R_eb; _bg = bg; _ba = ba; _d = clock_drift; _hb = baro_bias;
 		_cb = 0.0; _cb_ref = 0.0; _cb_set = false;
-		_gcb = 0.0; _gd = 0.0; _gclk_set = false;
+		_gcb = 0.0; _gd = 0.0; _gclk_set = false; _corr = Vec3();
 
 		for (int k = 0; k < N_AMB; k++) { _amb[k] = 0.0; _amb_key[k] = 0; _amb_active[k] = false; }
 
@@ -485,6 +485,66 @@ public:
 
 		H(IDX_GD) = 1.f;
 		return applyMeasurement(H, range_rate - (rd + _gd), sigma * sigma, _cfg.gate_gdop, delayed ? delay : 0.f);
+	}
+
+	/** Receiver position at a measurement time, with the corrections injected so far, for time-differenced updates. */
+	struct PositionMark {
+		Vec3 pos;
+		Vec3 corr;
+	};
+
+	PositionMark positionMark(float delay) const
+	{
+		Vec3 p = _pos, v = _vel;
+
+		if (delay > _cfg.min_delay) { backPropagate(delay, p, v); }
+
+		return PositionMark{p, _corr};
+	}
+
+	/**
+	 * GNSS time-differenced carrier phase (delta phase) as mean range rate [m/s] over one epoch interval. No
+	 * ambiguity is involved. The model is rho(p, sv) - rho(p_prev, sv_prev) + gd dt. The previous receiver position
+	 * is the INS position at that time plus the position corrections injected since, so the displacement over the
+	 * interval comes from the strapdown path and the update constrains the mean velocity error and the clock drift.
+	 * @param sv_prev satellite position at the previous epoch
+	 * @param prev receiver position mark taken at the previous epoch
+	 * @param delta_m change of the corrected carrier phase between the two epochs [m]
+	 * @param dt interval between the epochs [s]
+	 * @param sigma_m one-sigma noise of delta_m
+	 */
+	UpdateResult updateGnssDeltaPhase(const Vec3 &sv_pos, const Vec3 &sv_prev, const PositionMark &prev, double delta_m,
+					  double dt, float sigma_m, float delay)
+	{
+		flushCovariance();
+		UpdateResult res;
+
+		if (!_gclk_set || !(dt > 0.0)) { res.skipped = true; return res; }
+
+		Vec3 p = _pos, v = _vel;
+		const bool delayed = delay > _cfg.min_delay;
+
+		if (delayed) { backPropagate(delay, p, v); }
+
+		const Vec3 p_prev = prev.pos + (_corr - prev.corr);
+		const Vec3 d1 = p - sv_pos, d0 = p_prev - sv_prev;
+		const double r1 = d1.norm(), r0 = d0.norm();
+		const Vec3 u1 = d1 / r1, u0 = d0 / r0;
+		VecN H;
+		H.setZero();
+
+		for (int i = 0; i < 3; i++) {
+			H(IDX_P + i) = static_cast<float>((u1(i) - u0(i)) / dt);
+			H(IDX_V + i) = static_cast<float>(u0(i));
+		}
+
+		H(IDX_GD) = 1.f;
+		const double pred = (r1 - r0) / dt + _gd;
+		// the strapdown displacement measures the mean velocity over the interval, the state is the velocity at its end:
+		// add the variance of their difference from velocity and clock drift random walk
+		const double R = static_cast<double>(sigma_m) * static_cast<double>(sigma_m) / (dt * dt)
+				 + (static_cast<double>(_cfg.sig_a) * static_cast<double>(_cfg.sig_a) + static_cast<double>(_cfg.q_gdrift)) * dt / 3.0;
+		return applyMeasurement(H, delta_m / dt - pred, static_cast<float>(R), _cfg.gate_gcp, delayed ? delay : 0.f);
 	}
 
 	/**
@@ -810,6 +870,7 @@ private:
 		const Vec3 dv(D(IDX_V), D(IDX_V + 1), D(IDX_V + 2));
 		const Vec3 dth(D(IDX_TH), D(IDX_TH + 1), D(IDX_TH + 2));
 		_pos = _pos + dp;
+		_corr = _corr + dp;
 		_vel = _vel + dv;
 		Mat3 I;
 		I.setIdentity();
@@ -839,6 +900,7 @@ private:
 	Config _cfg;
 	bool _initialized{false};
 	Vec3 _pos, _vel, _bg, _ba, _acc, _fe, _f_dt;
+	Vec3 _corr; // sum of all position corrections injected since init
 	Mat3 _R;
 	double _d{0.0}, _hb{0.0}, _cb{0.0}, _cb_ref{0.0};
 	bool _cb_set{false};

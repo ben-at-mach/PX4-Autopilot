@@ -415,6 +415,29 @@ TEST(ApntInsGnss, CarrierPhaseImprovesVelocityAndPosition)
 	EXPECT_LT(b.cnt.cp_rejected, 3u);
 }
 
+TEST(ApntInsGnss, DeltaPhaseImprovesVelocityWithoutAmbiguities)
+{
+	const RunResult a = runScenario(1);
+	const RunResult d = runScenario(3);
+	std::printf("delta phase: pos %.2f m (PR+Doppler %.2f), vel %.3f m/s (%.3f), ambiguities %d, fused dp %u rejected %u, NEES/3 %.2f\n",
+		    d.pos_err, a.pos_err, d.vel_err, a.vel_err, d.n_amb, d.cnt.dp_fused, d.cnt.dp_rejected, d.max_nees);
+	EXPECT_TRUE(d.healthy);
+	EXPECT_EQ(d.n_amb, 0);
+	EXPECT_GT(d.cnt.dp_fused, 400u);
+	EXPECT_LT(d.vel_err, a.vel_err);
+	EXPECT_LT(d.cnt.dp_rejected, d.cnt.dp_fused / 40);
+}
+
+TEST(ApntInsGnss, DeltaPhaseSurvivesUnflaggedCycleSlip)
+{
+	const RunResult r = runScenario(3, 60.0, 30.0, false);
+	std::printf("delta phase slip: pos %.2f m, vel %.3f m/s, dp rejected %u\n", r.pos_err, r.vel_err, r.cnt.dp_rejected);
+	EXPECT_TRUE(r.healthy);
+	EXPECT_LT(r.vel_err, 0.15);
+	EXPECT_GT(r.cnt.dp_rejected, 0u);
+	EXPECT_LT(r.cnt.dp_rejected, r.cnt.dp_fused / 40);
+}
+
 TEST(ApntInsGnss, UnflaggedCycleSlipIsRecovered)
 {
 	const RunResult clean = runScenario(2);

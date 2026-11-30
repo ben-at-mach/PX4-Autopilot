@@ -311,13 +311,16 @@ parameters:
               Tightly coupled GNSS aiding from sensor_gnss_obs_epoch and sensor_gnss_nav_bits (instance 0): GPS L1 C/A
               only. Satellite positions come from the broadcast ephemeris decoded on board, so aiding starts once at least
               four satellites have one (up to about a minute after power-up without stored ephemeris). Pseudorange and
-              Doppler fuse every epoch. Carrier phase adds one ambiguity state per signal (at most 12, highest C/N0 first).
+              Doppler fuse every epoch. Carrier phase (2) adds one ambiguity state per signal (at most 12, highest C/N0 first). Delta phase (3)
+              fuses the carrier change between epochs as a range rate and needs no ambiguity; it replaces mode 2, because
+              both use the same carrier measurement.
               The ionosphere is not modelled.
           type: enum
           values:
             0: Off
             1: Pseudorange and Doppler
             2: Pseudorange, Doppler and carrier phase
+            3: Pseudorange, Doppler and delta phase
           default: 0
         APNT_GNSS_DLY:
           description:

@@ -382,16 +382,16 @@ struct Epoch {
 	const uint16_t *flags{nullptr};
 };
 
-enum class Source : uint8_t { Pseudorange, Doppler, Carrier };
+enum class Source : uint8_t { Pseudorange, Doppler, Carrier, DeltaPhase };
 
 struct Settings {
-	int mode{0};          // 0 off, 1 pseudorange and Doppler, 2 plus carrier phase
+	int mode{0};          // 0 off, 1 pseudorange and Doppler, 2 plus carrier phase, 3 plus delta phase (no ambiguities)
 	float el_min{0.17f};  // [rad]
 	float cn0_min{30.f};  // [dBHz]
 };
 
 struct Counters {
-	uint32_t pr_fused{0}, pr_rejected{0}, dop_fused{0}, dop_rejected{0}, cp_fused{0}, cp_rejected{0}, dropped{0};
+	uint32_t pr_fused{0}, pr_rejected{0}, dop_fused{0}, dop_rejected{0}, cp_fused{0}, cp_rejected{0}, dp_fused{0}, dp_rejected{0}, dropped{0};
 };
 
 /**
@@ -403,6 +403,7 @@ class Aiding
 public:
 	static constexpr hrt_us AMB_TIMEOUT_US = 2000000;
 	static constexpr int AMB_MAX_REJECTS = 3;
+	static constexpr double DP_MAX_INTERVAL = 2.0; // [s] longest carrier difference
 
 	/** @param words ten 32 bit RXM-SFRBX words of a GPS L1 C/A subframe */
 	bool ingestNavBits(uint8_t gnss_id, uint8_t sig_id, uint8_t sv_id, const uint32_t *words, int num_words, int ref_week)
@@ -435,7 +436,12 @@ public:
 	const Counters &counters() const { return _cnt; }
 
 	/** Call after a filter (re)initialization. */
-	void reset() { for (auto &l : _lock_prev) { l = 0; } }
+	void reset()
+	{
+		for (auto &l : _lock_prev) { l = 0; }
+
+		for (auto &p : _prev) { p.valid = false; }
+	}
 
 	/**
 	 * Fuse one epoch. @param now time stamp for ambiguity ageing [us] @param delay age of the measurement [s]
@@ -532,7 +538,36 @@ public:
 			sink(Source::Pseudorange, sv, res);
 			_cnt.pr_fused += res.fused; _cnt.pr_rejected += res.rejected; fused |= res.fused;
 
-			if (set.mode < 2 || !std::isfinite(g.obs.carrier)) { continue; }
+			if (set.mode < 2) { continue; }
+
+			if (set.mode == 3) {
+				// delta phase needs the previous epoch of the same satellite and an unbroken carrier in between
+				PrevCarrier &pc = _prev[sv];
+				const double dt = pc.valid ? timeDiff(ep.week, ep.tow, pc.week, pc.tow) : 0.0;
+				const bool have = std::isfinite(g.obs.carrier);
+
+				if (have && !g.slip && pc.valid && dt > 0.0 && dt <= DP_MAX_INTERVAL) {
+					float sigma = core.gnssSigma(cfg.gcp_a, cfg.gcp_b, el, cno);
+
+					if (ep.carrier_std_cycles && std::isfinite(ep.carrier_std_cycles[i])) {
+						const float s = static_cast<float>(static_cast<double>(ep.carrier_std_cycles[i]) * L1_WAVELENGTH);
+						sigma = s > sigma ? s : sigma;
+					}
+
+					res = core.updateGnssDeltaPhase(g.obs.sv_pos, pc.sv_pos, pc.mark,
+									g.obs.carrier - pc.carrier, dt, 1.4142136f * sigma, delay);
+					sink(Source::DeltaPhase, sv, res);
+					_cnt.dp_fused += res.fused; _cnt.dp_rejected += res.rejected; fused |= res.fused;
+				}
+
+				// an unflagged slip is rejected once, and the next epoch differences against the new phase
+				pc.valid = have;
+				pc.mark = core.positionMark(delay);
+				pc.carrier = g.obs.carrier; pc.sv_pos = g.obs.sv_pos; pc.week = ep.week; pc.tow = ep.tow;
+				continue;
+			}
+
+			if (!std::isfinite(g.obs.carrier)) { continue; }
 
 			const uint32_t key = (static_cast<uint32_t>(GNSS_ID_GPS) << 16) | (static_cast<uint32_t>(sv) << 8) | SIG_ID_GPS_L1CA;
 			float sigma = core.gnssSigma(cfg.gcp_a, cfg.gcp_b, el, cno);
@@ -579,6 +614,17 @@ private:
 	LnavDecoder _lnav[MAX_GPS_PRN + 1] {};
 	Candidate _cand[MAX_EPOCH_OBS] {};
 	uint16_t _lock_prev[MAX_GPS_PRN + 1] {};
+
+	struct PrevCarrier {
+		bool valid{false};
+		int week{0};
+		double tow{0};
+		double carrier{0};
+		Vec3 sv_pos;
+		Core::PositionMark mark;
+	};
+
+	PrevCarrier _prev[MAX_GPS_PRN + 1] {};
 	hrt_us _amb_seen[N_AMB] {};
 	uint8_t _amb_rejects[N_AMB] {};
 	Counters _cnt;

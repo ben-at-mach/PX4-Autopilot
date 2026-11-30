@@ -10,6 +10,7 @@ uint8 SOURCE_BARO = 2
 uint8 SOURCE_GNSS_PSEUDORANGE = 3
 uint8 SOURCE_GNSS_DOPPLER = 4
 uint8 SOURCE_GNSS_CARRIER = 5
+uint8 SOURCE_GNSS_DELTA_PHASE = 6
 
 int32 sv_id                     # [-] Satellite ID (GPS PRN for GNSS), 0 for baro
 float32 delay                   # [s] Measurement age used for the delayed update, 0 if applied without compensation
