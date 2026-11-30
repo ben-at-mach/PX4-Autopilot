@@ -36,6 +36,9 @@ px4_add_module(
 	MAIN ubx_hpe
 	SRCS
 		UbxHpe.cpp
+		UbxHpeParser.cpp
 	MODULE_CONFIG
 		module.yaml
 	)
+
+px4_add_unit_gtest(SRC UbxHpeParserTest.cpp EXTRA_SRCS UbxHpeParser.cpp)

@@ -61,8 +61,17 @@
 #include <px4_platform_common/posix.h>
 #include <px4_platform_common/tasks.h>
 #include <uORB/Publication.hpp>
+#include <uORB/PublicationMulti.hpp>
 #include <uORB/topics/gps_dump.h>
+#include <uORB/topics/satellite_info.h>
+#include <uORB/topics/sensor_gnss.h>
+#include <uORB/topics/sensor_gnss_rf.h>
+#include <uORB/topics/sensor_gnss_signals.h>
+#include <uORB/topics/sensor_gnss_spectrum.h>
+#include <lib/drivers/device/Device.hpp>
+#include <drivers/drv_sensor.h>
 
+#include "UbxHpeParser.hpp"
 #include "UbxHpeUbx.hpp"
 
 using namespace time_literals;
@@ -155,6 +164,15 @@ private:
 	int open_log_file();
 	void close_files();
 	void publish_gps_dump(const uint8_t *data, size_t len);
+	void process_ubx(const uint8_t *data, size_t len);
+	void handle_ubx(uint8_t msg_class, uint8_t msg_id, const uint8_t *payload, uint16_t length);
+	static void handle_ubx_trampoline(void *context, uint8_t msg_class, uint8_t msg_id, const uint8_t *payload,
+					  uint16_t length);
+	void handle_nav_pvt(const uint8_t *payload, uint16_t length);
+	void handle_mon_rf(const uint8_t *payload, uint16_t length);
+	void handle_mon_span(const uint8_t *payload, uint16_t length);
+	void handle_nav_sat(const uint8_t *payload, uint16_t length);
+	void handle_nav_sig(const uint8_t *payload, uint16_t length);
 	void sync_log_file(bool force);
 
 	char _device[64] {};
@@ -207,6 +225,26 @@ private:
 	perf_counter_t _fsync_error_perf {perf_alloc(PC_COUNT, MODULE_NAME": fsync errors")};
 
 	gps_dump_s _dump {};
+
+	// Decoded GNSS topics, only published when UBX_HPE_DECODE is set
+	bool _decode {false};
+	uint32_t _device_id {0};
+	hrt_abstime _sample_time {0};
+	ubx_hpe::FrameParser _frame_parser {};
+	sensor_gnss_s _gnss {};
+	float _hdop {NAN};
+	float _vdop {NAN};
+	uint32_t _span_center[ubx_hpe::kMaxRfBlocks] {};
+	uint32_t _pvt_count {0};
+	uint32_t _decode_errors {0};
+
+	uORB::PublicationMulti<sensor_gnss_s> _sensor_gnss_pub {ORB_ID(sensor_gnss)};
+	uORB::PublicationMulti<satellite_info_s> _satellite_info_pub {ORB_ID(satellite_info)};
+	uORB::PublicationMulti<sensor_gnss_signals_s> _sensor_gnss_signals_pub {ORB_ID(sensor_gnss_signals)};
+	uORB::PublicationMulti<sensor_gnss_rf_s> _sensor_gnss_rf_pub[ubx_hpe::kMaxRfBlocks] {
+		{ORB_ID(sensor_gnss_rf_block0)}, {ORB_ID(sensor_gnss_rf_block1)}, {ORB_ID(sensor_gnss_rf_block2)}};
+	uORB::PublicationMulti<sensor_gnss_spectrum_s> _sensor_gnss_spectrum_pub[ubx_hpe::kMaxRfBlocks] {
+		{ORB_ID(sensor_gnss_spectrum_block0)}, {ORB_ID(sensor_gnss_spectrum_block1)}, {ORB_ID(sensor_gnss_spectrum_block2)}};
 	uORB::Publication<gps_dump_s> _gps_dump_pub {ORB_ID(gps_dump)};
 };
 
@@ -229,6 +267,13 @@ UbxHpe::UbxHpe(const char *device, uint32_t baudrate, const char *output_path, b
 	_stat_rate = static_cast<uint8_t>(get_int_param("UBX_HPE_STAT", 10));
 	_span_rate = static_cast<uint8_t>(get_int_param("UBX_HPE_SPAN", 50));
 	_sfrbx_rate = static_cast<uint8_t>(get_int_param("UBX_HPE_SFRBX", 100));
+	_decode = get_int_param("UBX_HPE_DECODE", 0) != 0;
+
+	device::Device::DeviceId id {};
+	id.devid_s.bus_type = device::Device::DeviceBusType_SERIAL;
+	id.devid_s.devtype = DRV_GPS_DEVTYPE_UBX_20;
+	id.devid_s.bus = static_cast<uint8_t>(receiver_port);
+	_device_id = id.devid;
 }
 
 UbxHpe::~UbxHpe()
@@ -638,6 +683,8 @@ bool UbxHpe::configure_message_rates()
 
 	return append_u8(payload, sizeof(payload), offset, msgout_key_for_port(cfg_key::MSGOUT_UBX_NAV_PVT_I2C, port),
 			 _sol_rate)
+	       && append_u8(payload, sizeof(payload), offset, msgout_key_for_port(cfg_key::MSGOUT_UBX_NAV_DOP_I2C, port),
+			    _sol_rate)
 	       && append_u8(payload, sizeof(payload), offset, msgout_key_for_port(cfg_key::MSGOUT_UBX_NAV_RELPOSNED_I2C, port),
 			    _sol_rate)
 	       && append_u8(payload, sizeof(payload), offset, msgout_key_for_port(cfg_key::MSGOUT_UBX_RXM_RAWX_I2C, port),
@@ -926,6 +973,7 @@ void UbxHpe::run()
 		}
 
 		publish_gps_dump(buffer, bytes_read);
+		_sample_time = _last_byte_time;
 
 		if (_file_fd >= 0) {
 			const hrt_abstime write_start = hrt_absolute_time();
@@ -956,6 +1004,10 @@ void UbxHpe::run()
 					perf_count(_partial_write_perf);
 				}
 			}
+		}
+
+		if (_decode) {
+			process_ubx(buffer, bytes_read);
 		}
 
 		sync_log_file(false);
@@ -1091,6 +1143,167 @@ int UbxHpe::custom_command(int argc, char *argv[])
 	return print_usage("unknown command");
 }
 
+void UbxHpe::process_ubx(const uint8_t *data, size_t len)
+{
+	_frame_parser.parse(data, len, &UbxHpe::handle_ubx_trampoline, this);
+}
+
+void UbxHpe::handle_ubx_trampoline(void *context, uint8_t msg_class, uint8_t msg_id, const uint8_t *payload,
+				   uint16_t length)
+{
+	static_cast<UbxHpe *>(context)->handle_ubx(msg_class, msg_id, payload, length);
+}
+
+void UbxHpe::handle_ubx(uint8_t msg_class, uint8_t msg_id, const uint8_t *payload, uint16_t length)
+{
+	bool ok = true;
+
+	if (msg_class == ubx_hpe::kClassNav) {
+		switch (msg_id) {
+		case ubx_hpe::kIdNavPvt: handle_nav_pvt(payload, length); return;
+
+		case ubx_hpe::kIdNavDop: {
+				float pdop;
+				ok = ubx_hpe::decode_nav_dop(payload, length, _hdop, _vdop, pdop);
+				break;
+			}
+
+		case ubx_hpe::kIdNavSat: handle_nav_sat(payload, length); return;
+
+		case ubx_hpe::kIdNavSig: handle_nav_sig(payload, length); return;
+
+		default: break;
+		}
+
+	} else if (msg_class == ubx_hpe::kClassMon) {
+		if (msg_id == ubx_hpe::kIdMonRf) {
+			handle_mon_rf(payload, length);
+
+		} else if (msg_id == ubx_hpe::kIdMonSpan) {
+			handle_mon_span(payload, length);
+		}
+	}
+
+	if (!ok) {
+		++_decode_errors;
+	}
+}
+
+void UbxHpe::handle_nav_pvt(const uint8_t *payload, uint16_t length)
+{
+	// The RF-derived fields in _gnss are kept from the last MON-RF, so decode over the previous sample
+	if (!ubx_hpe::decode_nav_pvt(payload, length, _gnss)) {
+		++_decode_errors;
+		return;
+	}
+
+	_gnss.timestamp = hrt_absolute_time();
+	_gnss.timestamp_sample = _sample_time;
+	_gnss.timestamp_time_relative = 0;
+	_gnss.device_id = _device_id;
+	_gnss.hdop = _hdop;
+	_gnss.vdop = _vdop;
+	_sensor_gnss_pub.publish(_gnss);
+	++_pvt_count;
+}
+
+void UbxHpe::handle_mon_rf(const uint8_t *payload, uint16_t length)
+{
+	sensor_gnss_rf_s blocks[ubx_hpe::kMaxRfBlocks];
+	uint8_t num_blocks = 0;
+
+	if (!ubx_hpe::decode_mon_rf(payload, length, blocks, num_blocks)) {
+		++_decode_errors;
+		return;
+	}
+
+	const hrt_abstime now = hrt_absolute_time();
+	uint8_t worst_state = 0;
+	uint8_t worst_indicator = 0;
+
+	for (uint8_t i = 0; i < num_blocks; ++i) {
+		sensor_gnss_rf_s &rf = blocks[i];
+
+		// Older receivers do not report the band, MON-SPAN knows the actual center frequency
+		if (rf.center_frequency == 0 && rf.block_id < ubx_hpe::kMaxRfBlocks) {
+			rf.center_frequency = _span_center[rf.block_id];
+		}
+
+		rf.timestamp = now;
+		rf.timestamp_sample = _sample_time;
+		rf.device_id = _device_id;
+
+		if (rf.block_id < ubx_hpe::kMaxRfBlocks) {
+			_sensor_gnss_rf_pub[rf.block_id].publish(rf);
+		}
+
+		if (rf.jamming_state > worst_state) {
+			worst_state = rf.jamming_state;
+		}
+
+		if (rf.jamming_indicator > worst_indicator) {
+			worst_indicator = rf.jamming_indicator;
+		}
+	}
+
+	if (num_blocks > 0) {
+		// Noise and AGC follow block 0 as in the generic GPS driver, jamming reports the worst block
+		_gnss.noise = blocks[0].noise_per_ms;
+		_gnss.automatic_gain_control = blocks[0].automatic_gain_control;
+		_gnss.jamming_state = worst_state;
+		_gnss.jamming_indicator = worst_indicator;
+	}
+}
+
+void UbxHpe::handle_mon_span(const uint8_t *payload, uint16_t length)
+{
+	sensor_gnss_spectrum_s blocks[ubx_hpe::kMaxRfBlocks];
+	uint8_t num_blocks = 0;
+
+	if (!ubx_hpe::decode_mon_span(payload, length, blocks, num_blocks)) {
+		++_decode_errors;
+		return;
+	}
+
+	const hrt_abstime now = hrt_absolute_time();
+
+	for (uint8_t i = 0; i < num_blocks; ++i) {
+		blocks[i].timestamp = now;
+		blocks[i].timestamp_sample = _sample_time;
+		blocks[i].device_id = _device_id;
+		_span_center[i] = blocks[i].center_frequency;
+		_sensor_gnss_spectrum_pub[i].publish(blocks[i]);
+	}
+}
+
+void UbxHpe::handle_nav_sat(const uint8_t *payload, uint16_t length)
+{
+	satellite_info_s info;
+
+	if (!ubx_hpe::decode_nav_sat(payload, length, info)) {
+		++_decode_errors;
+		return;
+	}
+
+	info.timestamp = hrt_absolute_time();
+	_satellite_info_pub.publish(info);
+}
+
+void UbxHpe::handle_nav_sig(const uint8_t *payload, uint16_t length)
+{
+	sensor_gnss_signals_s signals;
+
+	if (!ubx_hpe::decode_nav_sig(payload, length, signals)) {
+		++_decode_errors;
+		return;
+	}
+
+	signals.timestamp = hrt_absolute_time();
+	signals.timestamp_sample = _sample_time;
+	signals.device_id = _device_id;
+	_sensor_gnss_signals_pub.publish(signals);
+}
+
 int UbxHpe::print_status()
 {
 	const hrt_abstime now = hrt_absolute_time();
@@ -1103,6 +1316,17 @@ int UbxHpe::print_status()
 	PX4_INFO("baudrate: %lu requested=%lu detected=%lu", (unsigned long)_baudrate,
 		 (unsigned long)_requested_baudrate, (unsigned long)_detected_baudrate);
 	PX4_INFO("uart open: %s", _uart.isOpen() ? "yes" : "no");
+
+	if (_decode) {
+		PX4_INFO("decode: frames=%lu pvt=%lu checksum_errors=%lu oversize=%lu decode_errors=%lu",
+			 (unsigned long)_frame_parser.frames(), (unsigned long)_pvt_count,
+			 (unsigned long)_frame_parser.checksum_errors(), (unsigned long)_frame_parser.oversize_frames(),
+			 (unsigned long)_decode_errors);
+
+	} else {
+		PX4_INFO("decode: disabled (UBX_HPE_DECODE)");
+	}
+
 	PX4_INFO("output: %s%s", _output_path[0] ? _output_path : "disabled", _exclusive_log_file ? " (exclusive)" : "");
 	PX4_INFO("gps_dump: %s instance=%u", _publish_dump ? "enabled" : "disabled", _dump_instance);
 	PX4_INFO("receiver config: %s port=UART%u probe=%s configured=%s", _configure_receiver ? "enabled" : "disabled",
