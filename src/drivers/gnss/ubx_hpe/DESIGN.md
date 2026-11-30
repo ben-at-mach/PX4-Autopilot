@@ -502,3 +502,9 @@ How the driver timestamps sensor_gnss so it behaves like the generic GPS driver 
 - `time_utc_usec` is the UTC of the NAV-PVT epoch, 0 unless date, time and fully resolved are all valid. PPS capture builds its timestamp from it plus the time since `timestamp`, so both must refer to the same epoch.
 - The system clock is set from NAV-PVT UTC when it is 5 s or more off and `SYS_TIME_SRC` includes GPS, the same policy as the GPS driver.
 - `PPS_CAP_GPS_ID` and `SENS_GNSSn_ID` name this receiver by its device ID: bus type serial, devtype UBX 20, bus is the receiver port.
+
+TODO: check UTC against GPS time alignment on hardware, with the receiver set to each `CFG-RATE-TIMEREF` value.
+- Confirm NAV iTOW and RAWX rcvTow are GPS time of week when measurements are UTC aligned, and that the epoch grid and `time_utc_usec` match.
+- Confirm the `PPS_CAP_GPS_ID` and `sensors` path gives the same corrected sample time with either setting, using a PPS capture.
+- Decide whether `UBX_HPE_PORT=1` should keep forcing UTC like the GPS driver, or leave the receiver default.
+- Decide whether setting the system clock from NAV-PVT should stay on by default.
