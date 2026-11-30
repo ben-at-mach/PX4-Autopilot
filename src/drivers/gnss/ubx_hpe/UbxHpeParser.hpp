@@ -38,7 +38,13 @@
 
 #include <uORB/topics/satellite_info.h>
 #include <uORB/topics/sensor_gnss.h>
+#include <uORB/topics/sensor_gnss_clock.h>
+#include <uORB/topics/sensor_gnss_comms.h>
+#include <uORB/topics/sensor_gnss_nav_bits.h>
+#include <uORB/topics/sensor_gnss_obs_epoch.h>
 #include <uORB/topics/sensor_gnss_relative.h>
+#include <uORB/topics/sensor_gnss_security.h>
+#include <uORB/topics/sensor_gnss_system.h>
 #include <uORB/topics/sensor_gnss_rf.h>
 #include <uORB/topics/sensor_gnss_signals.h>
 #include <uORB/topics/sensor_gnss_spectrum.h>
@@ -51,6 +57,11 @@ static constexpr uint8_t kClassMon = 0x0a;
 static constexpr uint8_t kClassRxm = 0x02;
 static constexpr uint8_t kClassSec = 0x27;
 static constexpr uint8_t kIdNavPvt = 0x07;
+static constexpr uint8_t kIdNavClock = 0x22;
+static constexpr uint8_t kIdRxmRawx = 0x15;
+static constexpr uint8_t kIdRxmSfrbx = 0x13;
+static constexpr uint8_t kIdMonSys = 0x39;
+static constexpr uint8_t kIdMonComms = 0x36;
 static constexpr uint8_t kIdNavRelPosNed = 0x3c;
 static constexpr uint8_t kIdNavDaHeading = 0x45;
 static constexpr uint8_t kIdNavStatus = 0x03;
@@ -129,8 +140,29 @@ struct SecSigInfo {
 	uint8_t spoofing_state {0};    // sensor_gnss SPOOFING_STATE
 };
 
-/** Jamming and spoofing summary from SEC-SIG. The per-frequency jam list is not decoded. */
+/** Jamming and spoofing summary from SEC-SIG. */
 bool decode_sec_sig(const uint8_t *payload, uint16_t length, SecSigInfo &info);
+
+/** Jamming and spoofing state plus the jam list per center frequency. Version 1 has no list, so count is 0. */
+bool decode_sec_sig_bands(const uint8_t *payload, uint16_t length, sensor_gnss_security_s &security);
+
+/** Receiver clock bias, drift and their accuracy. */
+bool decode_nav_clock(const uint8_t *payload, uint16_t length, sensor_gnss_clock_s &clock);
+
+/** CPU, memory and IO load and event counters. */
+bool decode_mon_sys(const uint8_t *payload, uint16_t length, sensor_gnss_system_s &system);
+
+/** Per port traffic statistics. Ports beyond PORTS_MAX are counted in none of the arrays. */
+bool decode_mon_comms(const uint8_t *payload, uint16_t length, sensor_gnss_comms_s &comms);
+
+/**
+ * Raw measurements. Pseudorange and carrier phase are NaN when the receiver flags them invalid. Loss of lock is not
+ * set, it can only be seen by comparing lock times between epochs. Observations beyond MAX_OBS set truncated.
+ */
+bool decode_rxm_rawx(const uint8_t *payload, uint16_t length, sensor_gnss_obs_epoch_s &epoch);
+
+/** One broadcast subframe, words as the receiver delivers them. */
+bool decode_rxm_sfrbx(const uint8_t *payload, uint16_t length, sensor_gnss_nav_bits_s &bits);
 
 /** Protocol, error and usage state of the last correction message, into the sensor_gnss corrections_* fields. */
 bool decode_rxm_cor(const uint8_t *payload, uint16_t length, sensor_gnss_s &gnss);

@@ -477,6 +477,12 @@ With `UBX_HPE_DECODE=1` the driver also parses the receiver stream (after the by
 | MON-SPAN | `sensor_gnss_spectrum_block0..2` |
 | NAV-RELPOSNED (`UBX_HPE_RELPOS`) | `sensor_gnss_relative`, for the rover of a moving-base pair (two X20P or two F9P) |
 | NAV-DAHEADING (`UBX_HPE_DAHDG`) | `sensor_gnss_relative`, for a single X20D. The param also enables the message output and zeroes the receiver heading offset |
+| SEC-SIG jam list | `sensor_gnss_security`, jamming and spoofing state plus jammed flag per center frequency (up to 32) |
+| NAV-CLOCK | `sensor_gnss_clock` |
+| MON-SYS | `sensor_gnss_system` |
+| MON-COMMS | `sensor_gnss_comms`, up to 8 ports |
+| RXM-RAWX (`UBX_HPE_RAWDEC`) | `sensor_gnss_obs_epoch`, up to 64 signals per epoch, about 2.9 KB, logged at every epoch |
+| RXM-SFRBX (`UBX_HPE_RAWDEC`) | `sensor_gnss_nav_bits`, one message per subframe, up to 16 words, not logged (the raw UBX file already has it) |
 | NAV-SAT | `satellite_info` (used satellites first, 40 max) |
 | NAV-SIG | `sensor_gnss_signals` (used signals first, 128 max) |
 
@@ -484,4 +490,4 @@ With `UBX_HPE_DECODE=1` the driver also parses the receiver stream (after the by
 
 Heading is only reported valid with a fixed carrier solution, a valid relative position and a baseline under 10 m, as in the generic GPS driver. The moving-base role setup itself (base RTCM output, rover input) is not configured by this driver.
 
-Not decoded yet: the SEC-SIG per-frequency jam list, NAV-CLOCK, MON-SYS and MON-COMMS.
+`sensor_gnss_obs_epoch` and `sensor_gnss_nav_bits` follow the raw observable messages in machindustries/gnss (commit fd6535c). `MAX_WORDS` of the nav bits message is 16 instead of 10 because the X20 reports up to 16 words per subframe. Loss of lock is not set in the observation flags, the receiver does not report it, it has to be derived from lock time between epochs. The ephemeris and ionosphere/UTC messages from that commit are not ported, so nothing decodes SFRBX words into ephemerides yet.

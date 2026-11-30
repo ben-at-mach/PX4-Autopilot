@@ -65,7 +65,13 @@
 #include <uORB/topics/gps_dump.h>
 #include <uORB/topics/satellite_info.h>
 #include <uORB/topics/sensor_gnss.h>
+#include <uORB/topics/sensor_gnss_clock.h>
+#include <uORB/topics/sensor_gnss_comms.h>
+#include <uORB/topics/sensor_gnss_nav_bits.h>
+#include <uORB/topics/sensor_gnss_obs_epoch.h>
 #include <uORB/topics/sensor_gnss_relative.h>
+#include <uORB/topics/sensor_gnss_security.h>
+#include <uORB/topics/sensor_gnss_system.h>
 #include <uORB/topics/sensor_gnss_rf.h>
 #include <uORB/topics/sensor_gnss_signals.h>
 #include <uORB/topics/sensor_gnss_spectrum.h>
@@ -172,6 +178,11 @@ private:
 	void handle_nav_pvt(const uint8_t *payload, uint16_t length);
 	void handle_nav_hpposllh(const uint8_t *payload, uint16_t length);
 	void handle_relative(uint8_t msg_id, const uint8_t *payload, uint16_t length);
+	void handle_nav_clock(const uint8_t *payload, uint16_t length);
+	void handle_mon_sys(const uint8_t *payload, uint16_t length);
+	void handle_mon_comms(const uint8_t *payload, uint16_t length);
+	void handle_rxm_rawx(const uint8_t *payload, uint16_t length);
+	void handle_rxm_sfrbx(const uint8_t *payload, uint16_t length);
 	bool configure_heading_output();
 	void handle_nav_status(const uint8_t *payload, uint16_t length);
 	void handle_sec_sig(const uint8_t *payload, uint16_t length);
@@ -251,6 +262,8 @@ private:
 	hrt_abstime _pending_sample_time {0};
 	hrt_abstime _hp_seen_time {0};
 	bool _relpos {false};
+	bool _raw_decode {false};
+	sensor_gnss_obs_epoch_s _obs_epoch {};
 	bool _dual_antenna_heading {false};
 	uint64_t _last_utc_usec {0};
 	uint32_t _last_utc_itow {0};
@@ -264,6 +277,12 @@ private:
 
 	uORB::PublicationMulti<sensor_gnss_s> _sensor_gnss_pub {ORB_ID(sensor_gnss)};
 	uORB::PublicationMulti<sensor_gnss_relative_s> _sensor_gnss_relative_pub {ORB_ID(sensor_gnss_relative)};
+	uORB::PublicationMulti<sensor_gnss_clock_s> _sensor_gnss_clock_pub {ORB_ID(sensor_gnss_clock)};
+	uORB::PublicationMulti<sensor_gnss_comms_s> _sensor_gnss_comms_pub {ORB_ID(sensor_gnss_comms)};
+	uORB::PublicationMulti<sensor_gnss_nav_bits_s> _sensor_gnss_nav_bits_pub {ORB_ID(sensor_gnss_nav_bits)};
+	uORB::PublicationMulti<sensor_gnss_obs_epoch_s> _sensor_gnss_obs_epoch_pub {ORB_ID(sensor_gnss_obs_epoch)};
+	uORB::PublicationMulti<sensor_gnss_security_s> _sensor_gnss_security_pub {ORB_ID(sensor_gnss_security)};
+	uORB::PublicationMulti<sensor_gnss_system_s> _sensor_gnss_system_pub {ORB_ID(sensor_gnss_system)};
 	uORB::PublicationMulti<satellite_info_s> _satellite_info_pub {ORB_ID(satellite_info)};
 	uORB::PublicationMulti<sensor_gnss_signals_s> _sensor_gnss_signals_pub {ORB_ID(sensor_gnss_signals)};
 	uORB::PublicationMulti<sensor_gnss_rf_s> _sensor_gnss_rf_pub[ubx_hpe::kMaxRfBlocks] {
@@ -294,6 +313,7 @@ UbxHpe::UbxHpe(const char *device, uint32_t baudrate, const char *output_path, b
 	_sfrbx_rate = static_cast<uint8_t>(get_int_param("UBX_HPE_SFRBX", 100));
 	_decode = get_int_param("UBX_HPE_DECODE", 0) != 0;
 	_relpos = get_int_param("UBX_HPE_RELPOS", 0) != 0;
+	_raw_decode = get_int_param("UBX_HPE_RAWDEC", 0) != 0;
 	_dual_antenna_heading = get_int_param("UBX_HPE_DAHDG", 0) != 0;
 
 	device::Device::DeviceId id {};
@@ -1238,12 +1258,20 @@ void UbxHpe::handle_ubx(uint8_t msg_class, uint8_t msg_id, const uint8_t *payloa
 
 		case ubx_hpe::kIdNavStatus: handle_nav_status(payload, length); return;
 
+		case ubx_hpe::kIdNavClock: handle_nav_clock(payload, length); return;
+
 		default: break;
 		}
 
 	} else if (msg_class == ubx_hpe::kClassRxm) {
 		if (msg_id == ubx_hpe::kIdRxmCor) {
 			handle_rxm_cor(payload, length);
+
+		} else if (msg_id == ubx_hpe::kIdRxmRawx) {
+			handle_rxm_rawx(payload, length);
+
+		} else if (msg_id == ubx_hpe::kIdRxmSfrbx) {
+			handle_rxm_sfrbx(payload, length);
 		}
 
 	} else if (msg_class == ubx_hpe::kClassSec) {
@@ -1257,6 +1285,12 @@ void UbxHpe::handle_ubx(uint8_t msg_class, uint8_t msg_id, const uint8_t *payloa
 
 		} else if (msg_id == ubx_hpe::kIdMonSpan) {
 			handle_mon_span(payload, length);
+
+		} else if (msg_id == ubx_hpe::kIdMonSys) {
+			handle_mon_sys(payload, length);
+
+		} else if (msg_id == ubx_hpe::kIdMonComms) {
+			handle_mon_comms(payload, length);
 		}
 	}
 
@@ -1387,6 +1421,15 @@ void UbxHpe::handle_sec_sig(const uint8_t *payload, uint16_t length)
 		return;
 	}
 
+	sensor_gnss_security_s security;
+
+	if (ubx_hpe::decode_sec_sig_bands(payload, length, security)) {
+		security.timestamp = hrt_absolute_time();
+		security.timestamp_sample = _sample_time;
+		security.device_id = _device_id;
+		_sensor_gnss_security_pub.publish(security);
+	}
+
 	// MON-RF jammingState is always 0 on receivers that send SEC-SIG v2 or later
 	_got_sec_sig_jamming = true;
 	_gnss.jamming_state = info.jamming_known ? info.jamming_state : sensor_gnss_s::JAMMING_STATE_UNKNOWN;
@@ -1395,6 +1438,90 @@ void UbxHpe::handle_sec_sig(const uint8_t *payload, uint16_t length)
 		_got_sec_sig_spoofing = true;
 		_gnss.spoofing_state = info.spoofing_state;
 	}
+}
+
+void UbxHpe::handle_nav_clock(const uint8_t *payload, uint16_t length)
+{
+	sensor_gnss_clock_s msg;
+
+	if (!ubx_hpe::decode_nav_clock(payload, length, msg)) {
+		++_decode_errors;
+		return;
+	}
+
+	msg.timestamp = hrt_absolute_time();
+	msg.timestamp_sample = _sample_time;
+	msg.device_id = _device_id;
+	_sensor_gnss_clock_pub.publish(msg);
+}
+
+void UbxHpe::handle_mon_sys(const uint8_t *payload, uint16_t length)
+{
+	sensor_gnss_system_s msg;
+
+	if (!ubx_hpe::decode_mon_sys(payload, length, msg)) {
+		++_decode_errors;
+		return;
+	}
+
+	msg.timestamp = hrt_absolute_time();
+	msg.timestamp_sample = _sample_time;
+	msg.device_id = _device_id;
+	_sensor_gnss_system_pub.publish(msg);
+}
+
+void UbxHpe::handle_mon_comms(const uint8_t *payload, uint16_t length)
+{
+	sensor_gnss_comms_s msg;
+
+	if (!ubx_hpe::decode_mon_comms(payload, length, msg)) {
+		++_decode_errors;
+		return;
+	}
+
+	msg.timestamp = hrt_absolute_time();
+	msg.timestamp_sample = _sample_time;
+	msg.device_id = _device_id;
+	_sensor_gnss_comms_pub.publish(msg);
+}
+
+void UbxHpe::handle_rxm_rawx(const uint8_t *payload, uint16_t length)
+{
+	if (!_raw_decode) {
+		return;
+	}
+
+	// Member scratch, an epoch is too large for the stack
+	sensor_gnss_obs_epoch_s &msg = _obs_epoch;
+
+	if (!ubx_hpe::decode_rxm_rawx(payload, length, msg)) {
+		++_decode_errors;
+		return;
+	}
+
+	msg.timestamp = hrt_absolute_time();
+	msg.timestamp_sample = _sample_time;
+	msg.device_id = _device_id;
+	_sensor_gnss_obs_epoch_pub.publish(msg);
+}
+
+void UbxHpe::handle_rxm_sfrbx(const uint8_t *payload, uint16_t length)
+{
+	if (!_raw_decode) {
+		return;
+	}
+
+	sensor_gnss_nav_bits_s msg;
+
+	if (!ubx_hpe::decode_rxm_sfrbx(payload, length, msg)) {
+		++_decode_errors;
+		return;
+	}
+
+	msg.timestamp = hrt_absolute_time();
+	msg.timestamp_sample = _sample_time;
+	msg.device_id = _device_id;
+	_sensor_gnss_nav_bits_pub.publish(msg);
 }
 
 void UbxHpe::handle_rxm_cor(const uint8_t *payload, uint16_t length)
