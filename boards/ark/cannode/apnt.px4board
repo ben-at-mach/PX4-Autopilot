@@ -1,0 +1,5 @@
+# Merged on top of default.px4board. The gps driver is off because it would share GPS 1 with iridium_apnt.
+# CONFIG_DRIVERS_GPS is not set
+CONFIG_DRIVERS_IRIDIUM_APNT=y
+CONFIG_UAVCANNODE_IRIDIUM_APNT=y
+CONFIG_WQ_TTY_STACKSIZE=3000
