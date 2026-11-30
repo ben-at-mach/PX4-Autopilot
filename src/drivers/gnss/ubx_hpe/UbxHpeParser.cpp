@@ -55,6 +55,8 @@ inline int32_t rd_i32(const uint8_t *p) { return static_cast<int32_t>(rd_u32(p))
 
 constexpr uint16_t kNavPvtSize = 92;
 constexpr uint16_t kNavDopSize = 18;
+constexpr uint16_t kNavRelPosNedSize = 64;
+constexpr uint16_t kNavDaHeadingSize = 60;
 constexpr uint16_t kNavHpPosLlhSize = 36;
 constexpr uint16_t kNavStatusSize = 16;
 constexpr uint16_t kHeaderSize = 4;
@@ -249,6 +251,126 @@ bool decode_nav_pvt(const uint8_t *p, uint16_t length, sensor_gnss_s &gnss)
 	}
 
 	return true;
+}
+
+namespace
+{
+
+// Shared between NAV-RELPOSNED and NAV-DAHEADING, whose flag layouts differ only in the heading valid bit
+void fill_heading(sensor_gnss_relative_s &rel, bool heading_flag, bool rel_pos_valid, bool carrier_fixed,
+		  int32_t heading_1e5deg, uint32_t acc_heading_1e5deg)
+{
+	const bool qualified = heading_flag && rel_pos_valid && carrier_fixed && rel.position_length < kMaxHeadingBaselineM;
+
+	rel.heading_valid = qualified;
+	rel.heading = NAN;
+	rel.heading_accuracy = NAN;
+
+	if (qualified) {
+		float heading = heading_1e5deg * 1e-5f * M_PI_F / 180.f;
+
+		if (heading > M_PI_F) {
+			heading -= 2.f * M_PI_F;
+
+		} else if (heading < -M_PI_F) {
+			heading += 2.f * M_PI_F;
+		}
+
+		rel.heading = heading;
+		rel.heading_accuracy = acc_heading_1e5deg * 1e-5f * M_PI_F / 180.f;
+	}
+}
+
+} // namespace
+
+bool decode_nav_relposned(const uint8_t *p, uint16_t length, sensor_gnss_relative_s &rel, uint32_t &itow)
+{
+	if (length < kNavRelPosNedSize) {
+		return false;
+	}
+
+	const uint32_t flags = rd_u32(p + 60);
+	rel = {};
+	itow = rd_u32(p + 4);
+	rel.reference_station_id = rd_u16(p + 2);
+
+	// cm for the coarse part plus 0.1 mm high precision part, to m
+	rel.position[0] = (rd_i32(p + 8) + static_cast<int8_t>(p[32]) * 1e-2f) * 1e-2f;
+	rel.position[1] = (rd_i32(p + 12) + static_cast<int8_t>(p[33]) * 1e-2f) * 1e-2f;
+	rel.position[2] = (rd_i32(p + 16) + static_cast<int8_t>(p[34]) * 1e-2f) * 1e-2f;
+	rel.position_length = (rd_i32(p + 20) + static_cast<int8_t>(p[35]) * 1e-2f) * 1e-2f;
+
+	rel.position_accuracy[0] = rd_u32(p + 36) * 1e-4f; // 0.1 mm to m
+	rel.position_accuracy[1] = rd_u32(p + 40) * 1e-4f;
+	rel.position_accuracy[2] = rd_u32(p + 44) * 1e-4f;
+	rel.accuracy_length = rd_u32(p + 48) * 1e-4f;
+
+	rel.gnss_fix_ok = flags & (1u << 0);
+	rel.differential_solution = flags & (1u << 1);
+	rel.relative_position_valid = flags & (1u << 2);
+	rel.carrier_solution_floating = flags & (1u << 3);
+	rel.carrier_solution_fixed = flags & (1u << 4);
+	rel.moving_base_mode = flags & (1u << 5);
+	rel.reference_position_miss = flags & (1u << 6);
+	rel.reference_observations_miss = flags & (1u << 7);
+	rel.relative_position_normalized = flags & (1u << 9);
+
+	fill_heading(rel, flags & (1u << 8), rel.relative_position_valid, rel.carrier_solution_fixed,
+		     rd_i32(p + 24), rd_u32(p + 52));
+	return true;
+}
+
+bool decode_nav_daheading(const uint8_t *p, uint16_t length, sensor_gnss_relative_s &rel, uint32_t &itow)
+{
+	if (length < kNavDaHeadingSize) {
+		return false;
+	}
+
+	const uint32_t flags = rd_u32(p + 56);
+	rel = {};
+	itow = rd_u32(p + 4);
+
+	// mm to m, vector from antenna 1 to antenna 2
+	rel.position[0] = rd_i32(p + 8) * 1e-3f;
+	rel.position[1] = rd_i32(p + 12) * 1e-3f;
+	rel.position[2] = rd_i32(p + 16) * 1e-3f;
+	rel.position_length = rd_i32(p + 20) * 1e-3f;
+
+	rel.position_accuracy[0] = rd_u32(p + 32) * 1e-3f;
+	rel.position_accuracy[1] = rd_u32(p + 36) * 1e-3f;
+	rel.position_accuracy[2] = rd_u32(p + 40) * 1e-3f;
+	rel.accuracy_length = rd_u32(p + 44) * 1e-3f;
+
+	// No reference station, moving base or normalized position flags in this message
+	rel.gnss_fix_ok = flags & (1u << 0);
+	rel.differential_solution = flags & (1u << 1);
+	rel.relative_position_valid = flags & (1u << 2);
+	rel.carrier_solution_floating = flags & (1u << 3);
+	rel.carrier_solution_fixed = flags & (1u << 4);
+
+	fill_heading(rel, flags & (1u << 6), rel.relative_position_valid, rel.carrier_solution_fixed,
+		     rd_i32(p + 24), rd_u32(p + 48));
+	return true;
+}
+
+uint64_t utc_from_itow(uint32_t itow, uint64_t last_utc_usec, uint32_t last_itow)
+{
+	if (last_utc_usec == 0) {
+		return 0;
+	}
+
+	// GPS and UTC differ by a whole number of seconds, so the offset within the week is the same in both
+	constexpr int64_t week_ms = 7 * 24 * 3600 * 1000LL;
+	int64_t delta_ms = static_cast<int64_t>(itow) - static_cast<int64_t>(last_itow);
+
+	if (delta_ms > week_ms / 2) {
+		delta_ms -= week_ms;
+
+	} else if (delta_ms < -week_ms / 2) {
+		delta_ms += week_ms;
+	}
+
+	return static_cast<uint64_t>(static_cast<int64_t>(last_utc_usec) + delta_ms * 1000);
 }
 
 bool nav_pvt_itow(const uint8_t *p, uint16_t length, uint32_t &itow)

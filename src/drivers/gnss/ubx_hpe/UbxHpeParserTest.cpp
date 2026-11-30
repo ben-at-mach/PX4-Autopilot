@@ -43,6 +43,8 @@ using namespace ubx_hpe;
 namespace
 {
 
+constexpr float kPiF = 3.14159265358979f;
+
 void put_u16(std::vector<uint8_t> &v, size_t off, uint16_t x) { v[off] = x & 0xff; v[off + 1] = x >> 8; }
 void put_u32(std::vector<uint8_t> &v, size_t off, uint32_t x) { for (int i = 0; i < 4; ++i) { v[off + i] = (x >> (8 * i)) & 0xff; } }
 
@@ -421,6 +423,91 @@ TEST(UbxHpeDecode, RxmCor)
 	ASSERT_TRUE(decode_rxm_cor(p.data(), p.size(), g));
 	EXPECT_EQ(g.corrections_protocol, sensor_gnss_s::CORRECTIONS_PROTOCOL_QZSS_L6);
 	EXPECT_FALSE(decode_rxm_cor(p.data(), 7, g));
+}
+
+TEST(UbxHpeDecode, NavRelPosNed)
+{
+	std::vector<uint8_t> p(64, 0);
+	p[0] = 1;
+	put_u16(p, 2, 42);
+	put_u32(p, 4, 345600000);
+	put_u32(p, 8, 150);                          // N 1.50 m
+	put_u32(p, 12, static_cast<uint32_t>(-200)); // E -2.00 m
+	put_u32(p, 16, 10);                          // D 0.10 m
+	put_u32(p, 20, 250);                         // length 2.50 m
+	put_u32(p, 24, 27000000);                    // 270 deg
+	p[32] = 5; p[33] = static_cast<uint8_t>(-5); p[34] = 0; p[35] = 10; // 0.1 mm parts
+	put_u32(p, 36, 100); put_u32(p, 40, 200); put_u32(p, 44, 300); put_u32(p, 48, 150); // 0.1 mm
+	put_u32(p, 52, 50000);                       // 0.5 deg
+	put_u32(p, 60, 0x01 | 0x04 | (2 << 3) | 0x20 | 0x100); // fixOK, relPosValid, carrier fixed, moving base, heading valid
+
+	sensor_gnss_relative_s r {};
+	uint32_t itow = 0;
+	ASSERT_TRUE(decode_nav_relposned(p.data(), 64, r, itow));
+	EXPECT_EQ(itow, 345600000u);
+	EXPECT_EQ(r.reference_station_id, 42);
+	EXPECT_NEAR(r.position[0], 1.5005f, 1e-6);   // 150 cm + 5 * 0.1 mm
+	EXPECT_NEAR(r.position[1], -2.0005f, 1e-6);  // -200 cm - 5 * 0.1 mm
+	EXPECT_NEAR(r.position_length, 2.501f, 1e-6); // 250 cm + 10 * 0.1 mm
+	EXPECT_NEAR(r.position_accuracy[1], 0.02f, 1e-7);
+	EXPECT_NEAR(r.accuracy_length, 0.015f, 1e-7);
+	EXPECT_TRUE(r.carrier_solution_fixed);
+	EXPECT_FALSE(r.carrier_solution_floating);
+	EXPECT_TRUE(r.moving_base_mode);
+	EXPECT_TRUE(r.heading_valid);
+	EXPECT_NEAR(r.heading, -M_PI_2, 1e-5);
+	EXPECT_NEAR(r.heading_accuracy, 0.5f * kPiF / 180.f, 1e-6);
+
+	put_u32(p, 60, 0x01 | 0x04 | (1 << 3) | 0x100); // carrier float: no heading
+	ASSERT_TRUE(decode_nav_relposned(p.data(), 64, r, itow));
+	EXPECT_FALSE(r.heading_valid);
+	EXPECT_TRUE(std::isnan(r.heading));
+	EXPECT_TRUE(r.carrier_solution_floating);
+
+	put_u32(p, 60, 0x01 | 0x04 | (2 << 3) | 0x100);
+	put_u32(p, 20, 1500); // 15 m baseline exceeds the heading limit
+	ASSERT_TRUE(decode_nav_relposned(p.data(), 64, r, itow));
+	EXPECT_FALSE(r.heading_valid);
+
+	EXPECT_FALSE(decode_nav_relposned(p.data(), 63, r, itow));
+}
+
+TEST(UbxHpeDecode, NavDaHeading)
+{
+	std::vector<uint8_t> p(60, 0);
+	p[0] = 2;
+	put_u32(p, 4, 1000);
+	put_u32(p, 8, 500); put_u32(p, 12, 500); put_u32(p, 16, 0); // mm
+	put_u32(p, 20, 707);
+	put_u32(p, 24, 4500000); // 45 deg
+	put_u32(p, 32, 3); put_u32(p, 36, 4); put_u32(p, 40, 5); put_u32(p, 44, 2); // mm
+	put_u32(p, 48, 20000); // 0.2 deg
+	put_u32(p, 56, 0x01 | 0x04 | (2 << 3) | 0x40); // headingValid is bit 6 here
+
+	sensor_gnss_relative_s r {};
+	uint32_t itow = 0;
+	ASSERT_TRUE(decode_nav_daheading(p.data(), 60, r, itow));
+	EXPECT_EQ(itow, 1000u);
+	EXPECT_NEAR(r.position[0], 0.5f, 1e-6);
+	EXPECT_NEAR(r.position_length, 0.707f, 1e-6);
+	EXPECT_NEAR(r.position_accuracy[2], 0.005f, 1e-7);
+	EXPECT_TRUE(r.heading_valid);
+	EXPECT_NEAR(r.heading, M_PI_4, 1e-5);
+	EXPECT_NEAR(r.heading_accuracy, 0.2f * kPiF / 180.f, 1e-6);
+
+	put_u32(p, 56, 0x01 | 0x04 | (2 << 3) | 0x100); // the RELPOSNED heading bit is not the DAHEADING one
+	ASSERT_TRUE(decode_nav_daheading(p.data(), 60, r, itow));
+	EXPECT_FALSE(r.heading_valid);
+	EXPECT_FALSE(decode_nav_daheading(p.data(), 59, r, itow));
+}
+
+TEST(UbxHpeDecode, UtcFromItow)
+{
+	EXPECT_EQ(utc_from_itow(5000, 0, 0), 0u);
+	EXPECT_EQ(utc_from_itow(5250, 1000000000, 5000), 1000250000ull);
+	EXPECT_EQ(utc_from_itow(4750, 1000000000, 5000), 999750000ull);
+	// Across the GPS week rollover the epoch is 20 ms earlier, not a week later
+	EXPECT_EQ(utc_from_itow(604799990, 2000000000, 10), 2000000000ull - 20000);
 }
 
 TEST(UbxHpeDecode, UtcConversion)

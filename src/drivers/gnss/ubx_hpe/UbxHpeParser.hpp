@@ -38,6 +38,7 @@
 
 #include <uORB/topics/satellite_info.h>
 #include <uORB/topics/sensor_gnss.h>
+#include <uORB/topics/sensor_gnss_relative.h>
 #include <uORB/topics/sensor_gnss_rf.h>
 #include <uORB/topics/sensor_gnss_signals.h>
 #include <uORB/topics/sensor_gnss_spectrum.h>
@@ -50,6 +51,8 @@ static constexpr uint8_t kClassMon = 0x0a;
 static constexpr uint8_t kClassRxm = 0x02;
 static constexpr uint8_t kClassSec = 0x27;
 static constexpr uint8_t kIdNavPvt = 0x07;
+static constexpr uint8_t kIdNavRelPosNed = 0x3c;
+static constexpr uint8_t kIdNavDaHeading = 0x45;
 static constexpr uint8_t kIdNavStatus = 0x03;
 static constexpr uint8_t kIdNavHpPosLlh = 0x14;
 static constexpr uint8_t kIdRxmCor = 0x34;
@@ -131,6 +134,22 @@ bool decode_sec_sig(const uint8_t *payload, uint16_t length, SecSigInfo &info);
 
 /** Protocol, error and usage state of the last correction message, into the sensor_gnss corrections_* fields. */
 bool decode_rxm_cor(const uint8_t *payload, uint16_t length, sensor_gnss_s &gnss);
+
+/** Longest antenna baseline for which a heading is reported as valid. */
+static constexpr float kMaxHeadingBaselineM = 10.f;
+
+/**
+ * Relative position to the moving base (or reference station) in NED. Heading is NaN and heading_valid false unless
+ * the receiver flags it valid with a fixed carrier solution and a baseline below kMaxHeadingBaselineM.
+ * time_utc_usec, timestamps and device_id are left to the caller, itow is the epoch to derive time_utc_usec from.
+ */
+bool decode_nav_relposned(const uint8_t *payload, uint16_t length, sensor_gnss_relative_s &rel, uint32_t &itow);
+
+/** Dual antenna heading of a single receiver (X20D), same output rules as decode_nav_relposned. */
+bool decode_nav_daheading(const uint8_t *payload, uint16_t length, sensor_gnss_relative_s &rel, uint32_t &itow);
+
+/** UTC of a GPS time of week, given a UTC and iTOW pair from the same receiver. 0 if no pair is known. */
+uint64_t utc_from_itow(uint32_t itow, uint64_t last_utc_usec, uint32_t last_itow);
 
 /** Horizontal, vertical and position DOP. */
 bool decode_nav_dop(const uint8_t *payload, uint16_t length, float &hdop, float &vdop, float &pdop);
