@@ -321,6 +321,108 @@ TEST(UbxHpeDecode, NavSigUsedFirstAndTruncation)
 	EXPECT_EQ(s.iono_model[0], 8);
 }
 
+TEST(UbxHpeDecode, NavHpPosLlh)
+{
+	std::vector<uint8_t> p(36, 0);
+	put_u32(p, 4, 123456);
+	put_u32(p, 8, static_cast<uint32_t>(-1223456789)); // lon
+	put_u32(p, 12, 377654321);                         // lat
+	put_u32(p, 16, 30000); put_u32(p, 20, 28500);
+	p[24] = static_cast<uint8_t>(-45); p[25] = 67; p[26] = 5; p[27] = static_cast<uint8_t>(-3);
+	put_u32(p, 28, 125); put_u32(p, 32, 250); // 0.1 mm
+
+	sensor_gnss_s g {};
+	uint32_t itow = 0;
+	bool applied = false;
+	ASSERT_TRUE(decode_nav_hpposllh(p.data(), p.size(), g, itow, applied));
+	EXPECT_TRUE(applied);
+	EXPECT_EQ(itow, 123456u);
+	EXPECT_NEAR(g.longitude, -122.3456789 - 45e-9, 1e-11);
+	EXPECT_NEAR(g.latitude, 37.7654321 + 67e-9, 1e-11);
+	EXPECT_NEAR(g.altitude_ellipsoid, 30.0005, 1e-9);
+	EXPECT_NEAR(g.altitude_msl, 28.4997, 1e-9);
+	EXPECT_NEAR(g.eph, 0.0125f, 1e-7);
+	EXPECT_NEAR(g.epv, 0.025f, 1e-7);
+
+	sensor_gnss_s untouched {};
+	p[3] = 0x01; // invalidLlh
+	ASSERT_TRUE(decode_nav_hpposllh(p.data(), p.size(), untouched, itow, applied));
+	EXPECT_FALSE(applied);
+	EXPECT_EQ(untouched.latitude, 0.0);
+	EXPECT_FALSE(decode_nav_hpposllh(p.data(), 35, untouched, itow, applied));
+}
+
+TEST(UbxHpeDecode, NavPvtItow)
+{
+	auto p = pvt_payload();
+	put_u32(p, 0, 987654);
+	uint32_t itow = 0;
+	ASSERT_TRUE(nav_pvt_itow(p.data(), p.size(), itow));
+	EXPECT_EQ(itow, 987654u);
+}
+
+TEST(UbxHpeDecode, NavStatusSpoofing)
+{
+	std::vector<uint8_t> p(16, 0);
+	p[7] = 3 << 3;
+	uint8_t s = 0;
+	ASSERT_TRUE(decode_nav_status(p.data(), p.size(), s));
+	EXPECT_EQ(s, 3);
+	p[7] = 0x07; // psmState bits must not leak in
+	ASSERT_TRUE(decode_nav_status(p.data(), p.size(), s));
+	EXPECT_EQ(s, 0);
+	EXPECT_FALSE(decode_nav_status(p.data(), 15, s));
+}
+
+TEST(UbxHpeDecode, SecSig)
+{
+	SecSigInfo info;
+	// v3: jamDetEnabled, jamState 2 (warning), spfDetEnabled, spfState 2
+	std::vector<uint8_t> p {3, static_cast<uint8_t>(0x01 | (2 << 1) | 0x08 | (2 << 4)), 0, 0};
+	ASSERT_TRUE(decode_sec_sig(p.data(), p.size(), info));
+	EXPECT_TRUE(info.jamming_known);
+	EXPECT_EQ(info.jamming_state, sensor_gnss_s::JAMMING_STATE_DETECTED);
+	EXPECT_TRUE(info.spoofing_known);
+	EXPECT_EQ(info.spoofing_state, 2);
+
+	p[1] = static_cast<uint8_t>(0x01 | (1 << 1) | (3 << 4)); // spoofing detection disabled bit clear, spfState ignored by flag
+	ASSERT_TRUE(decode_sec_sig(p.data(), p.size(), info));
+	EXPECT_EQ(info.jamming_state, sensor_gnss_s::JAMMING_STATE_OK);
+	EXPECT_FALSE(info.spoofing_known);
+
+	p[1] = 2 << 1; // jamming detection disabled
+	ASSERT_TRUE(decode_sec_sig(p.data(), p.size(), info));
+	EXPECT_FALSE(info.jamming_known);
+	EXPECT_EQ(info.jamming_state, 0);
+
+	std::vector<uint8_t> v1 {1, 0, 0, 0, static_cast<uint8_t>(0x01 | (1 << 1))}; // jamFlags at offset 4
+	ASSERT_TRUE(decode_sec_sig(v1.data(), v1.size(), info));
+	EXPECT_EQ(info.jamming_state, sensor_gnss_s::JAMMING_STATE_OK);
+	EXPECT_FALSE(decode_sec_sig(v1.data(), 4, info));
+}
+
+TEST(UbxHpeDecode, RxmCor)
+{
+	std::vector<uint8_t> p(12, 0);
+	put_u32(p, 4, 2 | (1 << 5) | (2 << 7)); // SPARTN, error free, used
+	sensor_gnss_s g {};
+	ASSERT_TRUE(decode_rxm_cor(p.data(), p.size(), g));
+	EXPECT_EQ(g.corrections_protocol, sensor_gnss_s::CORRECTIONS_PROTOCOL_SPARTN);
+	EXPECT_FALSE(g.corrections_crc_failed);
+	EXPECT_EQ(g.corrections_msg_used, sensor_gnss_s::CORRECTIONS_MSG_USED_USED);
+
+	put_u32(p, 4, 1 | (2 << 5) | (1 << 7)); // RTCM3, erroneous, not used
+	ASSERT_TRUE(decode_rxm_cor(p.data(), p.size(), g));
+	EXPECT_EQ(g.corrections_protocol, sensor_gnss_s::CORRECTIONS_PROTOCOL_RTCM3);
+	EXPECT_TRUE(g.corrections_crc_failed);
+	EXPECT_EQ(g.corrections_msg_used, sensor_gnss_s::CORRECTIONS_MSG_USED_NOT_USED);
+
+	put_u32(p, 4, 30);
+	ASSERT_TRUE(decode_rxm_cor(p.data(), p.size(), g));
+	EXPECT_EQ(g.corrections_protocol, sensor_gnss_s::CORRECTIONS_PROTOCOL_QZSS_L6);
+	EXPECT_FALSE(decode_rxm_cor(p.data(), 7, g));
+}
+
 TEST(UbxHpeDecode, UtcConversion)
 {
 	EXPECT_EQ(utc_to_usec(1970, 1, 1, 0, 0, 0, 0), 0u);
