@@ -183,11 +183,35 @@ void LoggedTopics::add_default_topics()
 	add_topic_multi("timesync_status", 1000, 3);
 	add_topic_multi("telemetry_status", 1000, 4);
 
-#if defined(CONFIG_GPS_UBX_SPAN)
-	int32_t gps_ubx_spectrum = 0;
-	param_get(param_find("GPS_UBX_SPECTRUM"), &gps_ubx_spectrum);
+	add_topic_multi("sensor_gnss_signals", 1000, 2);
 
-	if (gps_ubx_spectrum > 0) {
+#if defined(CONFIG_DRIVERS_GNSS_UBX_HPE)
+	add_topic_multi("sensor_gnss_clock", 1000, 2);
+	add_topic_multi("sensor_gnss_comms", 1000, 2);
+	add_topic_multi("sensor_gnss_security", 1000, 2);
+	add_topic_multi("sensor_gnss_system", 1000, 2);
+
+	int32_t ubx_hpe_rawdec = 0;
+	param_get(param_find("UBX_HPE_RAWDEC"), &ubx_hpe_rawdec);
+
+	if (ubx_hpe_rawdec > 0) {
+		add_topic_multi("sensor_gnss_obs_epoch", 0, 2);
+	}
+
+#endif
+
+#if defined(CONFIG_GPS_UBX_SPAN) || defined(CONFIG_DRIVERS_GNSS_UBX_HPE)
+	int32_t gps_ubx_spectrum = 0;
+	int32_t ubx_hpe_decode = 0;
+
+#if defined(CONFIG_GPS_UBX_SPAN)
+	param_get(param_find("GPS_UBX_SPECTRUM"), &gps_ubx_spectrum);
+#endif
+#if defined(CONFIG_DRIVERS_GNSS_UBX_HPE)
+	param_get(param_find("UBX_HPE_DECODE"), &ubx_hpe_decode);
+#endif
+
+	if (gps_ubx_spectrum > 0 || ubx_hpe_decode > 0) {
 		add_topic_multi("sensor_gnss_spectrum_block0", 5000, 2);
 		add_topic_multi("sensor_gnss_spectrum_block1", 5000, 2);
 		add_topic_multi("sensor_gnss_spectrum_block2", 5000, 2);

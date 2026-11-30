@@ -1,6 +1,6 @@
 # apnt_ins
 
-ECEF INS error-state EKF (18 states) aided by Iridium APNT range rate and pseudorange and by baro height. It runs next to EKF2 in shadow mode: nothing consumes its output. The filter follows `dippy/apnt_soop/filters/ins_ekf.py` and the delayed update follows `ins_delay.py` (method "approx") and `dippy/docs/apnt-implementation-plan.md` section 9.2, option 2b.
+ECEF INS error-state EKF (20 states plus 12 carrier ambiguity slots) aided by Iridium APNT range rate and pseudorange, optionally by GPS L1 C/A raw observables (tight coupling), and by baro height. It runs next to EKF2 in shadow mode: nothing consumes its output. The filter follows `dippy/apnt_soop/filters/ins_ekf.py` and the delayed update follows `ins_delay.py` (method "approx") and `dippy/docs/apnt-implementation-plan.md` section 9.2, option 2b.
 
 ## Inputs
 
@@ -85,6 +85,21 @@ up to 100 ms old; the module still runs on `lp_default`.
 
 Position, velocity, attitude, and clock bias are double (the H753 has a double FPU; not checked against the board build flags). Covariance is float. The clock bias is stored relative to the first pseudorange, whose ~1e14 m constant is kept in a separate double. The first pseudorange only sets that reference. 18x18 products are written as loops so the work-queue stack (`lp_default`) holds no matrix temporaries.
 
+## GNSS tight coupling (`APNT_GNSS_EN`)
+
+Inputs are `sensor_gnss_obs_epoch` (RXM-RAWX) and `sensor_gnss_nav_bits` (RXM-SFRBX) from the `ubx_hpe` driver. The driver does not decode ephemerides, so `apnt_ins_gnss.hpp` decodes GPS LNAV subframes 1 to 3 itself (IODE/IODC consistency, week resolved against the epoch week) and computes satellite position, velocity and clock from the broadcast ephemeris.
+
+- `APNT_GNSS_EN`: 0 off, 1 pseudorange + Doppler, 2 also carrier phase (ambiguity states), 3 also delta phase (carrier change between epochs as a range rate, no ambiguity, replaces 2 since both use the same carrier). Runs together with Iridium.
+- Extra states: GNSS clock bias and drift (separate from the Iridium clock) and one ambiguity per tracked signal (12 slots). A new ambiguity is initialized with its cross-covariance to the other states so its first epoch carries no information.
+- Doppler is fused as range rate, code as pseudorange (satellite clock, relativity, TGD, Saastamoinen troposphere, Sagnac applied), carrier as range plus ambiguity. Sigmas scale with elevation and C/N0.
+- Receiver latency is `now - timestamp_sample + APNT_GNSS_DLY` through the same delayed-update path as Iridium.
+- Delta phase (mode 3): the carrier change between two epochs of one satellite (at most 2 s apart) is fused as a mean range rate. The model uses the strapdown displacement over the interval (INS position at the previous epoch plus the position corrections injected since), so it constrains velocity and clock drift without ambiguity states. The measurement variance includes the velocity and clock-drift random walk over the interval. A slip flagged by the receiver skips the epoch; an unflagged one is rejected once and the next epoch differences against the new phase.
+- Cycle slips: flagged by locktime decrease, loss-of-lock or receiver clock reset (slot released). An unflagged slip of more than a few cycles is rejected by the gate and the slot is re-initialized after 3 rejects. A 1 cycle slip (0.19 m) is not detected.
+
+Limits: GPS L1 C/A only (other constellations and signals are ignored), no ionosphere model (the ambiguity absorbs the mean, code keeps the rest), `APNT_GNSS_DLY` is an estimate, the ephemeris store and ambiguity bookkeeping are in a heap object created at start.
+
+Real-data check (`replay/apnt_ins_gnss_replay.cpp`, 2026-11-24 airborne X20P log, PPK truth, ephemerides from the RAWX/SFRBX of the log): decoded ephemerides match the DLR RINEX broadcast file to 0.0000 m. The IMU there is synthesized from NAV-PVT velocity, so velocity numbers are optimistic. With added IMU bias and noise over 1 hour, starting 15 m off: carrier mode 4.2 m horizontal / 2.8 m vertical median vs PPK, 0.05 m/s; delta phase (mode 3) 4.1 m / 3.4 m, 0.034 m/s; pseudorange + Doppler 4.6 m / 4.5 m, 0.27 m/s. Measurement NIS is far below 1 (sigma defaults are conservative, not tuned). Not run on hardware, SITL end to end or NuttX.
+
 ## Known limits
 
 - Start state comes from EKF2; no ground alignment.
@@ -96,3 +111,5 @@ Position, velocity, attitude, and clock bias are double (the H753 has a double F
 
 - `apnt_ins_test.cpp`: finite-difference check of the error-state transition against the nonlinear mechanization, clock-reference and gate behavior, convergence on a synthetic scenario with 1e14 m pseudorange offset, and the delayed update (at 0.7 s delay, 4 seeds, the forward approximation beats applying the measurement at arrival).
 - Replay against `dippy/apnt_soop/filters/ins_delay.py` on the 2026-11-24 log, 30 min, 0.7 s delay, method approx: same accept and reject counts (range rate 4038/0, pseudorange 4035/2), position difference median 0.017 m and max 0.20 m, velocity difference max 0.0135 m/s. Over 4 min at 0.3 s: max 0.07 m and 0.003 m/s. The Python filter was given the pseudorange with a constant removed: with the absolute ~1e14 m clock bias its `cb += d dt` rounds at 0.0156 m per step and drifts by meters over minutes.
+
+Follow-up work (shared carrier modes, base station and differential formulations, alternative solvers): see GNSS_PLAN.md.

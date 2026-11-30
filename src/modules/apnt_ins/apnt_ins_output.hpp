@@ -156,7 +156,7 @@ public:
 		_pending_att = static_cast<float>(angle);
 
 		if (s > 1e-12 && angle > 0.0) {
-			const double a = std::min(angle, std::min(angle / _cfg.tau_att, static_cast<double>(_cfg.slew_att)) * dt);
+			const double a = std::min(angle, std::min(angle / static_cast<double>(_cfg.tau_att), static_cast<double>(_cfg.slew_att)) * dt);
 			_R = orthonormalize(expmSo3(v * (a / s)) * _R);
 			_pending_att = static_cast<float>(angle - a);
 		}

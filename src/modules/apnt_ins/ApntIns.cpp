@@ -44,7 +44,8 @@ ModuleBase::Descriptor ApntIns::desc{task_spawn, custom_command, print_usage};
 
 ApntIns::ApntIns() :
 	ModuleParams(nullptr),
-	ScheduledWorkItem(MODULE_NAME, px4::wq_configurations::lp_default)
+	ScheduledWorkItem(MODULE_NAME, px4::wq_configurations::lp_default),
+	_gnss(new apnt_ins::gnss::Aiding())
 {
 	updateConfig();
 	_state_pub.advertise();
@@ -59,6 +60,7 @@ ApntIns::ApntIns() :
 ApntIns::~ApntIns()
 {
 	releaseImu();
+	delete _gnss;
 }
 
 int ApntIns::task_spawn(int argc, char *argv[])
@@ -166,6 +168,10 @@ void ApntIns::updateConfig()
 	c.sig_pr[3] = _param_pr_sig3.get();
 	c.gate_pr = _param_pr_gate.get();
 	c.sig_baro = _param_baro_sig.get();
+	c.gpr_a = _param_gpr_sig.get();
+	c.gdop_a = _param_gdop_sig.get();
+	c.gcp_a = _param_gcp_sig.get();
+	c.gate_gpr = c.gate_gdop = c.gate_gcp = _param_gnss_gate.get();
 	_core.setConfig(c);
 
 	OutputConfig oc;
@@ -241,6 +247,21 @@ void ApntIns::Run()
 	if (_imu_idx < 0 && !selectImu()) {
 		ScheduleDelayed(100_ms);
 		return;
+	}
+
+	// Ephemerides are collected even before the filter is initialized
+	if (_param_gnss_en.get() > 0) {
+		if (_obs_sub.updated()) {
+			_obs_sub.copy(&_obs);
+			_gnss_week = _obs.gps_week;
+			_obs_pending = true;
+		}
+
+		sensor_gnss_nav_bits_s bits;
+
+		while (_nav_bits_sub.update(&bits)) {
+			handleNavBits(bits);
+		}
 	}
 
 	vehicle_imu_s imu;
@@ -440,6 +461,7 @@ bool ApntIns::tryInit()
 	_initialized = true;
 	_last_aiding = 0;
 	_latency_floor_valid = false;
+	_gnss->reset();
 	_n_resets++;
 	return true;
 }
@@ -495,6 +517,11 @@ void ApntIns::processImu(const vehicle_imu_s &imu)
 
 	while (_svi_sub.update(&svi)) {
 		handleSvi(svi, now);
+	}
+
+	if (_obs_pending) {
+		_obs_pending = false;
+		handleGnssObs(_obs, now);
 	}
 
 	handleBaro(now);
@@ -729,6 +756,64 @@ void ApntIns::handleSvi(const iridium_apnt_svi_s &svi, hrt_abstime now)
 	}
 }
 
+void ApntIns::handleNavBits(const sensor_gnss_nav_bits_s &bits)
+{
+	_gnss->ingestNavBits(bits.gnss_id, bits.sig_id, bits.sv_id, bits.words, bits.num_words, _gnss_week);
+}
+
+void ApntIns::handleGnssObs(const sensor_gnss_obs_epoch_s &obs, hrt_abstime now)
+{
+	using namespace apnt_ins::gnss;
+	static_assert(FLAG_PSEUDORANGE_VALID == sensor_gnss_obs_epoch_s::FLAG_PSEUDORANGE_VALID
+		      && FLAG_CARRIER_PHASE_VALID == sensor_gnss_obs_epoch_s::FLAG_CARRIER_PHASE_VALID
+		      && FLAG_DOPPLER_VALID == sensor_gnss_obs_epoch_s::FLAG_DOPPLER_VALID
+		      && FLAG_HALF_CYCLE_VALID == sensor_gnss_obs_epoch_s::FLAG_HALF_CYCLE_VALID
+		      && FLAG_LOSS_OF_LOCK == sensor_gnss_obs_epoch_s::FLAG_LOSS_OF_LOCK, "flag bits differ from the message");
+	static_assert(MAX_EPOCH_OBS == sensor_gnss_obs_epoch_s::MAX_OBS, "observation count differs from the message");
+
+	Settings set;
+	set.mode = _param_gnss_en.get();
+	set.el_min = math::radians(_param_gnss_elmin.get());
+	set.cn0_min = _param_gnss_cnomin.get();
+
+	const hrt_abstime ts = obs.timestamp_sample != 0 ? obs.timestamp_sample : obs.timestamp;
+	const float delay = static_cast<float>(now - ts) * 1e-6f + _param_gnss_dly.get();
+
+	if (set.mode <= 0 || delay > _param_dly_max.get()) {
+		return;
+	}
+
+	Epoch ep;
+	ep.week = obs.gps_week;
+	ep.tow = obs.tow_s;
+	ep.time_is_gps = obs.time_system == sensor_gnss_obs_epoch_s::TIME_SYSTEM_GPS;
+	ep.clock_reset = (obs.receiver_status & 0x02) != 0; // u-blox recStat clkReset
+	ep.num_obs = obs.num_obs;
+	ep.gnss_id = obs.gnss_id;
+	ep.sv_id = obs.sv_id;
+	ep.sig_id = obs.sig_id;
+	ep.pseudorange = obs.pseudorange_m;
+	ep.carrier_cycles = obs.carrier_phase_cycles;
+	ep.doppler_hz = obs.doppler_hz;
+	ep.cno = obs.cno_dbhz;
+	ep.carrier_std_cycles = obs.carrier_phase_std_cycles;
+	ep.locktime_ms = obs.locktime_ms;
+	ep.flags = obs.flags;
+
+	const bool fused = _gnss->update(_core, ep, now, delay, set,
+	[&](Source src, int sv, const UpdateResult & res) {
+		const uint8_t source = src == Source::Pseudorange ? apnt_ins_aid_source_s::SOURCE_GNSS_PSEUDORANGE
+				       : src == Source::Doppler ? apnt_ins_aid_source_s::SOURCE_GNSS_DOPPLER
+				       : src == Source::Carrier ? apnt_ins_aid_source_s::SOURCE_GNSS_CARRIER
+				       : apnt_ins_aid_source_s::SOURCE_GNSS_DELTA_PHASE;
+		publishAid(res, source, sv, delay, _last_imu_sample);
+	});
+
+	if (fused) {
+		_last_aiding = now;
+	}
+}
+
 void ApntIns::handleBaro(hrt_abstime now)
 {
 	vehicle_air_data_s air;
@@ -810,6 +895,24 @@ void ApntIns::publishState(hrt_abstime ts_sample)
 	s.n_pr_rejected = _n_pr_rejected;
 	s.n_dropped = _n_dropped;
 	s.n_resets = _n_resets;
+	s.gnss_clock_bias = _core.gnssClockBias();
+	s.gnss_clock_drift = static_cast<float>(_core.gnssClockDrift());
+	s.gnss_clock_bias_std = _core.sigma(IDX_GCB);
+	s.gnss_clock_drift_std = _core.sigma(IDX_GD);
+
+	s.n_gnss_ephemeris = static_cast<uint8_t>(_gnss->healthyEphemerides());
+
+	s.n_gnss_ambiguities = static_cast<uint8_t>(_core.activeSlots());
+	const apnt_ins::gnss::Counters &gc = _gnss->counters();
+	s.n_gnss_pr_fused = gc.pr_fused;
+	s.n_gnss_pr_rejected = gc.pr_rejected;
+	s.n_gnss_dop_fused = gc.dop_fused;
+	s.n_gnss_dop_rejected = gc.dop_rejected;
+	s.n_gnss_cp_fused = gc.cp_fused;
+	s.n_gnss_cp_rejected = gc.cp_rejected;
+	s.n_gnss_dp_fused = gc.dp_fused;
+	s.n_gnss_dp_rejected = gc.dp_rejected;
+	s.n_gnss_dropped = gc.dropped;
 	s.init_position_source = _init_pos_used;
 	s.init_attitude_source = _init_att_used;
 	_state_pub.publish(s);
@@ -833,6 +936,16 @@ int ApntIns::print_status()
 	PX4_INFO("rr fused %" PRIu32 " rejected %" PRIu32 ", pr fused %" PRIu32 " rejected %" PRIu32 ", dropped %" PRIu32
 		 ", inits %" PRIu32 ", last delay %.3f s", _n_rr_fused, _n_rr_rejected, _n_pr_fused, _n_pr_rejected, _n_dropped, _n_resets,
 		 (double)_last_delay);
+
+	if (_param_gnss_en.get() > 0) {
+		const apnt_ins::gnss::Counters &gc = _gnss->counters();
+		PX4_INFO("GNSS: ephemerides %d, clock %s, ambiguities %d, pr %" PRIu32 "/%" PRIu32 ", doppler %" PRIu32 "/%" PRIu32
+			 ", carrier %" PRIu32 "/%" PRIu32 ", delta phase %" PRIu32 "/%" PRIu32 " (fused/rejected), dropped %" PRIu32,
+			 _gnss->healthyEphemerides(), _core.gnssClockSet() ? "set" : "not set", _core.activeSlots(), gc.pr_fused,
+			 gc.pr_rejected, gc.dop_fused, gc.dop_rejected, gc.cp_fused, gc.cp_rejected, gc.dp_fused, gc.dp_rejected,
+			 gc.dropped);
+	}
+
 	return 0;
 }
 
