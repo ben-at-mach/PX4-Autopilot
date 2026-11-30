@@ -1,0 +1,465 @@
+/****************************************************************************
+ *
+ *   Copyright (c) 2026 PX4 Development Team. All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in
+ *    the documentation and/or other materials provided with the
+ *    distribution.
+ * 3. Neither the name PX4 nor the names of its contributors may be
+ *    used to endorse or promote products derived from this software
+ *    without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
+ * FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
+ * COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
+ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
+ * BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS
+ * OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED
+ * AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
+ * ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ *
+ ****************************************************************************/
+
+#include "UbxHpeParser.hpp"
+
+#include <math.h>
+#include <string.h>
+
+#include <matrix/math.hpp>
+
+namespace ubx_hpe
+{
+
+namespace
+{
+
+inline uint16_t rd_u16(const uint8_t *p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }
+inline int16_t rd_i16(const uint8_t *p) { return static_cast<int16_t>(rd_u16(p)); }
+inline uint32_t rd_u32(const uint8_t *p)
+{
+	return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16)
+	       | (static_cast<uint32_t>(p[3]) << 24);
+}
+inline int32_t rd_i32(const uint8_t *p) { return static_cast<int32_t>(rd_u32(p)); }
+
+constexpr uint16_t kNavPvtSize = 92;
+constexpr uint16_t kNavDopSize = 18;
+constexpr uint16_t kHeaderSize = 4;
+constexpr uint16_t kNavSatHeader = 8;
+constexpr uint16_t kNavSatEntry = 12;
+constexpr uint16_t kNavSigHeader = 8;
+constexpr uint16_t kNavSigEntry = 16;
+constexpr uint16_t kMonRfEntry = 24;
+constexpr uint16_t kMonSpanEntry = 272;
+
+constexpr uint8_t kPvtValidAll = 0x07; // validDate, validTime, fullyResolved
+constexpr uint8_t kPvtFlagGnssFixOk = 0x01;
+constexpr uint8_t kPvtFlagDiffSoln = 0x02;
+
+constexpr uint32_t kNominalFreqL1 = 1575420000;
+constexpr uint32_t kNominalFreqL2 = 1227600000;
+constexpr uint32_t kNominalFreqL3 = 1202025000;
+constexpr uint32_t kNominalFreqL5 = 1176450000;
+
+} // namespace
+
+void FrameParser::parse(const uint8_t *data, size_t length, Handler handler, void *context)
+{
+	for (size_t i = 0; i < length; ++i) {
+		const uint8_t b = data[i];
+
+		switch (_state) {
+		case State::Sync1:
+			if (b == 0xb5) { _state = State::Sync2; }
+
+			break;
+
+		case State::Sync2:
+			_state = (b == 0x62) ? State::Class : (b == 0xb5 ? State::Sync2 : State::Sync1);
+			_ck_a = 0;
+			_ck_b = 0;
+			break;
+
+		case State::Class:
+			_class = b;
+			add_checksum(b);
+			_state = State::Id;
+			break;
+
+		case State::Id:
+			_id = b;
+			add_checksum(b);
+			_state = State::Length1;
+			break;
+
+		case State::Length1:
+			_length = b;
+			add_checksum(b);
+			_state = State::Length2;
+			break;
+
+		case State::Length2:
+			_length = static_cast<uint16_t>(_length | (b << 8));
+			add_checksum(b);
+			_index = 0;
+			_skip_payload = _length > kMaxPayload;
+
+			if (_skip_payload) {
+				++_oversize_frames;
+			}
+
+			_state = (_length == 0) ? State::CkA : State::Payload;
+			break;
+
+		case State::Payload:
+			if (!_skip_payload) {
+				_payload[_index] = b;
+			}
+
+			add_checksum(b);
+
+			if (++_index >= _length) {
+				_state = State::CkA;
+			}
+
+			break;
+
+		case State::CkA:
+			_state = (b == _ck_a) ? State::CkB : State::Sync1;
+
+			if (b != _ck_a && !_skip_payload) {
+				++_checksum_errors;
+			}
+
+			break;
+
+		case State::CkB:
+			if (b == _ck_b) {
+				if (!_skip_payload) {
+					++_frames;
+					handler(context, _class, _id, _payload, _length);
+				}
+
+			} else if (!_skip_payload) {
+				++_checksum_errors;
+			}
+
+			_state = State::Sync1;
+			break;
+		}
+	}
+}
+
+uint64_t utc_to_usec(uint16_t year, uint8_t month, uint8_t day, uint8_t hour, uint8_t min, uint8_t sec,
+		     int32_t nano)
+{
+	// Days from civil date, proleptic Gregorian (Howard Hinnant)
+	const int32_t y = static_cast<int32_t>(year) - (month <= 2 ? 1 : 0);
+	const int32_t era = (y >= 0 ? y : y - 399) / 400;
+	const uint32_t yoe = static_cast<uint32_t>(y - era * 400);
+	const uint32_t doy = (153u * (month > 2 ? month - 3u : month + 9u) + 2u) / 5u + day - 1u;
+	const uint32_t doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+	const int64_t days = static_cast<int64_t>(era) * 146097 + static_cast<int64_t>(doe) - 719468;
+	const int64_t seconds = days * 86400 + hour * 3600 + min * 60 + sec;
+	return static_cast<uint64_t>(seconds * 1000000 + nano / 1000);
+}
+
+bool decode_nav_pvt(const uint8_t *p, uint16_t length, sensor_gnss_s &gnss)
+{
+	if (length < kNavPvtSize) {
+		return false;
+	}
+
+	const uint8_t valid = p[11];
+	const uint8_t fix_type = p[20];
+	const uint8_t flags = p[21];
+
+	uint8_t fix = 0;
+
+	if (flags & kPvtFlagGnssFixOk) {
+		switch (fix_type) {
+		case 1: fix = sensor_gnss_s::FIX_TYPE_EXTRAPOLATED; break; // dead reckoning only
+
+		case 2: fix = sensor_gnss_s::FIX_TYPE_2D; break;
+
+		case 3: // fallthrough
+		case 4: fix = sensor_gnss_s::FIX_TYPE_3D; break; // 4 is GNSS plus dead reckoning
+
+		default: fix = 0; break; // none, or time only
+		}
+
+		if (fix >= sensor_gnss_s::FIX_TYPE_3D && fix != sensor_gnss_s::FIX_TYPE_EXTRAPOLATED) {
+			const uint8_t carrier = flags >> 6;
+
+			if (carrier == 1) {
+				fix = sensor_gnss_s::FIX_TYPE_RTK_FLOAT;
+
+			} else if (carrier == 2) {
+				fix = sensor_gnss_s::FIX_TYPE_RTK_FIXED;
+
+			} else if (flags & kPvtFlagDiffSoln) {
+				fix = sensor_gnss_s::FIX_TYPE_RTCM_CODE_DIFFERENTIAL;
+			}
+		}
+	}
+
+	gnss.fix_type = fix;
+	gnss.vel_ned_valid = (flags & kPvtFlagGnssFixOk) != 0;
+	gnss.satellites_used = p[23];
+
+	gnss.longitude = rd_i32(p + 24) * 1e-7;
+	gnss.latitude = rd_i32(p + 28) * 1e-7;
+	gnss.altitude_ellipsoid = rd_i32(p + 32) * 1e-3;
+	gnss.altitude_msl = rd_i32(p + 36) * 1e-3;
+	gnss.eph = static_cast<float>(rd_u32(p + 40)) * 1e-3f;
+	gnss.epv = static_cast<float>(rd_u32(p + 44)) * 1e-3f;
+	gnss.vel_north = static_cast<float>(rd_i32(p + 48)) * 1e-3f;
+	gnss.vel_east = static_cast<float>(rd_i32(p + 52)) * 1e-3f;
+	gnss.vel_down = static_cast<float>(rd_i32(p + 56)) * 1e-3f;
+	gnss.ground_speed = static_cast<float>(rd_i32(p + 60)) * 1e-3f;
+	gnss.speed_accuracy = static_cast<float>(rd_u32(p + 68)) * 1e-3f;
+	gnss.course_accuracy = static_cast<float>(rd_u32(p + 72)) * 1e-5f * M_PI_F / 180.f;
+
+	float course = static_cast<float>(rd_i32(p + 64)) * 1e-5f * M_PI_F / 180.f;
+
+	if (course > M_PI_F) {
+		course -= 2.f * M_PI_F;
+	}
+
+	gnss.course = course;
+
+	if ((valid & kPvtValidAll) == kPvtValidAll) {
+		gnss.time_utc_usec = utc_to_usec(rd_u16(p + 4), p[6], p[7], p[8], p[9], p[10], rd_i32(p + 16));
+
+	} else {
+		gnss.time_utc_usec = 0;
+	}
+
+	return true;
+}
+
+bool decode_nav_dop(const uint8_t *p, uint16_t length, float &hdop, float &vdop, float &pdop)
+{
+	if (length < kNavDopSize) {
+		return false;
+	}
+
+	pdop = rd_u16(p + 6) * 0.01f;
+	vdop = rd_u16(p + 10) * 0.01f;
+	hdop = rd_u16(p + 12) * 0.01f;
+	return true;
+}
+
+bool decode_mon_rf(const uint8_t *p, uint16_t length, sensor_gnss_rf_s *blocks, uint8_t &num_blocks)
+{
+	num_blocks = 0;
+
+	if (length < kHeaderSize) {
+		return false;
+	}
+
+	uint8_t n = p[1];
+
+	if (length < kHeaderSize + n * kMonRfEntry) {
+		return false;
+	}
+
+	if (n > kMaxRfBlocks) {
+		n = kMaxRfBlocks;
+	}
+
+	for (uint8_t i = 0; i < n; ++i) {
+		const uint8_t *b = p + kHeaderSize + i * kMonRfEntry;
+		sensor_gnss_rf_s &rf = blocks[i];
+		rf = {};
+		rf.block_id = b[0];
+		rf.jamming_state = b[1] & 0x03;
+		rf.antenna_status = b[2];
+		rf.antenna_power = b[3];
+		rf.post_status = rd_u32(b + 4);
+		rf.noise_per_ms = rd_u16(b + 12);
+		rf.automatic_gain_control = rd_u16(b + 14);
+		rf.jamming_indicator = b[16];
+		rf.i_offset = static_cast<int8_t>(b[17]);
+		rf.i_magnitude = b[18];
+		rf.q_offset = static_cast<int8_t>(b[19]);
+		rf.q_magnitude = b[20];
+
+		switch (b[21]) {
+		case 1: rf.center_frequency = kNominalFreqL1; break;
+
+		case 2: rf.center_frequency = kNominalFreqL2; break;
+
+		case 3: rf.center_frequency = kNominalFreqL3; break;
+
+		case 4: rf.center_frequency = kNominalFreqL5; break;
+
+		default: rf.center_frequency = 0; break;
+		}
+	}
+
+	num_blocks = n;
+	return true;
+}
+
+bool decode_mon_span(const uint8_t *p, uint16_t length, sensor_gnss_spectrum_s *blocks, uint8_t &num_blocks)
+{
+	num_blocks = 0;
+
+	if (length < kHeaderSize) {
+		return false;
+	}
+
+	uint8_t n = p[1];
+
+	if (length < kHeaderSize + n * kMonSpanEntry) {
+		return false;
+	}
+
+	if (n > kMaxRfBlocks) {
+		n = kMaxRfBlocks;
+	}
+
+	for (uint8_t i = 0; i < n; ++i) {
+		const uint8_t *b = p + kHeaderSize + i * kMonSpanEntry;
+		sensor_gnss_spectrum_s &sp = blocks[i];
+		sp = {};
+		sp.block_id = i; // the message carries no block id
+		memcpy(sp.spectrum, b, sizeof(sp.spectrum));
+		sp.spectrum_span = rd_u32(b + 256);
+		sp.resolution = rd_u32(b + 260);
+		sp.center_frequency = rd_u32(b + 264);
+		sp.programmable_gain_amplifier = b[268];
+	}
+
+	num_blocks = n;
+	return true;
+}
+
+uint8_t satellite_info_svid(uint8_t gnss_id, uint8_t sv_id)
+{
+	switch (gnss_id) {
+	case 0: return (sv_id >= 1 && sv_id <= 32) ? sv_id : 255;
+
+	case 1: return (sv_id >= 120 && sv_id <= 158) ? sv_id : 255;
+
+	case 2: return (sv_id >= 1 && sv_id <= 36) ? static_cast<uint8_t>(sv_id + 210) : 255;
+
+	case 3:
+		if (sv_id >= 1 && sv_id <= 5) { return static_cast<uint8_t>(sv_id + 158); }
+
+		return (sv_id >= 6 && sv_id <= 37) ? static_cast<uint8_t>(sv_id + 27) : 255;
+
+	case 4: return (sv_id >= 1 && sv_id <= 10) ? static_cast<uint8_t>(sv_id + 172) : 255;
+
+	case 5: return (sv_id >= 1 && sv_id <= 10) ? static_cast<uint8_t>(sv_id + 192) : 255;
+
+	case 6: return (sv_id >= 1 && sv_id <= 32) ? static_cast<uint8_t>(sv_id + 64) : 255;
+
+	default: return 255;
+	}
+}
+
+bool decode_nav_sat(const uint8_t *p, uint16_t length, satellite_info_s &info)
+{
+	if (length < kNavSatHeader) {
+		return false;
+	}
+
+	const uint8_t num = p[5];
+
+	if (length < kNavSatHeader + num * kNavSatEntry) {
+		return false;
+	}
+
+	info = {};
+	uint8_t out = 0;
+
+	for (int pass = 0; pass < 2; ++pass) {
+		const bool want_used = (pass == 0);
+
+		for (uint8_t i = 0; i < num && out < satellite_info_s::SAT_INFO_MAX_SATELLITES; ++i) {
+			const uint8_t *s = p + kNavSatHeader + i * kNavSatEntry;
+			const bool used = (rd_u32(s + 8) & 0x08) != 0;
+
+			if (used != want_used) {
+				continue;
+			}
+
+			const uint8_t svid = satellite_info_svid(s[0], s[1]);
+			const int8_t elev = static_cast<int8_t>(s[3]);
+			const int16_t azim = rd_i16(s + 4);
+
+			info.svid[out] = svid;
+			info.prn[out] = svid;
+			info.used[out] = used ? 1 : 0;
+			info.snr[out] = s[2];
+			// satellite_info carries unsigned angles, so a satellite below the horizon reads as 0
+			info.elevation[out] = elev > 0 ? static_cast<uint8_t>(elev) : 0;
+			info.azimuth[out] = azim > 0 ? static_cast<uint8_t>(azim * 255.f / 360.f) : 0;
+			++out;
+		}
+	}
+
+	info.count = out;
+	return true;
+}
+
+bool decode_nav_sig(const uint8_t *p, uint16_t length, sensor_gnss_signals_s &signals)
+{
+	if (length < kNavSigHeader) {
+		return false;
+	}
+
+	const uint8_t num = p[5];
+
+	if (length < kNavSigHeader + num * kNavSigEntry) {
+		return false;
+	}
+
+	signals = {};
+	signals.total = num;
+	uint8_t out = 0;
+
+	for (int pass = 0; pass < 2; ++pass) {
+		const bool want_used = (pass == 0);
+
+		for (uint8_t i = 0; i < num && out < sensor_gnss_signals_s::SIGNALS_MAX; ++i) {
+			const uint8_t *s = p + kNavSigHeader + i * kNavSigEntry;
+			const uint16_t flags = rd_u16(s + 10);
+			const bool used = (flags & sensor_gnss_signals_s::FLAG_PR_USED) != 0;
+
+			if (used != want_used) {
+				continue;
+			}
+
+			signals.gnss_id[out] = s[0];
+			signals.sv_id[out] = s[1];
+			signals.sig_id[out] = s[2];
+			signals.freq_id[out] = s[3];
+			signals.pr_res[out] = rd_i16(s + 4);
+			signals.cno[out] = s[6];
+			signals.quality[out] = s[7];
+			signals.correction_source[out] = s[8];
+			signals.iono_model[out] = s[9];
+			signals.flags[out] = flags;
+			++out;
+		}
+	}
+
+	signals.count = out;
+	return true;
+}
+
+} // namespace ubx_hpe

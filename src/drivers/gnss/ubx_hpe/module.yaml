@@ -124,6 +124,19 @@ parameters:
         max: 1
         default: 1
         reboot_required: true
+      UBX_HPE_DECODE:
+        description:
+          short: Decode and publish GNSS topics
+          long: |
+            Parse NAV-PVT, NAV-DOP, NAV-SAT, NAV-SIG, MON-RF and MON-SPAN from the receiver stream and
+            publish sensor_gnss, satellite_info, sensor_gnss_signals, sensor_gnss_rf_block* and
+            sensor_gnss_spectrum_block*. Leave disabled when another driver already publishes
+            sensor_gnss for the same receiver, or the sensors module may see two receivers.
+        type: int32
+        min: 0
+        max: 1
+        default: 0
+        reboot_required: true
       UBX_HPE_FILE:
         description:
           short: Write UBX file

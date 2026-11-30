@@ -464,3 +464,19 @@ The PX4-side `uavcan` module should keep the existing GNSS bridge intact and add
 ### Practical Recommendation
 
 If PX4 has direct access to a UBX-enabled receiver UART, start with the PX4 UART driver because it is easiest to debug and preserves raw evidence. If UART1 is captive and UART2 is not guaranteed to accept UBX config, use the DroneCAN node as the provisioning and UBX endpoint, then bridge standard navigation plus compact HPE diagnostics and selected raw UBX chunks back to PX4.
+
+## Decoded GNSS topics
+
+With `UBX_HPE_DECODE=1` the driver also parses the receiver stream (after the bytes have been written to the log, so logging is never delayed) and publishes:
+
+| UBX message | Topic |
+| --- | --- |
+| NAV-PVT, NAV-DOP | `sensor_gnss` (one sample per NAV-PVT; HDOP/VDOP from the latest NAV-DOP) |
+| MON-RF | `sensor_gnss_rf_block0..2`, plus noise, AGC and worst-case jamming in `sensor_gnss` |
+| MON-SPAN | `sensor_gnss_spectrum_block0..2` |
+| NAV-SAT | `satellite_info` (used satellites first, 40 max) |
+| NAV-SIG | `sensor_gnss_signals` (used signals first, 128 max) |
+
+`vehicle_gnss` is published by the sensors module from `sensor_gnss`, not by this driver. Parsing lives in `UbxHpeParser.*` with no dependency on the module class and is covered by `UbxHpeParserTest.cpp`.
+
+Not decoded yet: NAV-STATUS (spoofing state), SEC-SIG, NAV-HPPOSLLH, NAV-RELPOSNED, RXM-COR.
