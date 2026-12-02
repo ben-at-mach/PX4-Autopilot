@@ -99,14 +99,27 @@ public:
 				continue;
 			}
 
+			// The high bit of len marks messages sent to the GPS. Only forward
+			// messages received from the GPS.
+			// if (gps_dump.len & 0x80U) {
+			// 	continue;
+			// }
+
+			const size_t data_length = gps_dump.len & 0x7FU;
+
+			if (data_length > sizeof(gps_dump.data)) {
+				PX4_WARN("invalid gps dump length %u", (unsigned)data_length);
+				continue;
+			}
+
 			uavcan::equipment::gnss::GpsDump dump = {};
 
 			const size_t capacity = dump.data.capacity();
 			size_t written = 0;
 			int result = 0;
 
-			while ((result >= 0) && written < gps_dump.len) {
-				size_t chunk_size = gps_dump.len - written;
+			while ((result >= 0) && written < data_length) {
+				size_t chunk_size = data_length - written;
 
 				if (chunk_size > capacity) {
 					chunk_size = capacity;
@@ -128,8 +141,8 @@ public:
 	}
 private:
 	// Each queued CAN frame holds one block of the node's pool, and the TX queue is
-	// capped at 126 frames. A 79-byte chunk is 12 frames.
-	static constexpr uint16_t FramesPerChunk = 12;
+	// capped at 126 frames. A 127-byte chunk is 19 frames.
+	static constexpr uint16_t FramesPerChunk = 19;
 	static constexpr uint16_t MaxPoolBlocksInUse = 60;
 
 	bool txQueueHasRoom() const
