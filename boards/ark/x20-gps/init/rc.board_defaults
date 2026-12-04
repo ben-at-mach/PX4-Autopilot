@@ -9,5 +9,16 @@ param set-default CANNODE_SUB_RTCM 1
 param set-default GPS_1_GNSS 47
 param set-default SENS_IMU_CLPNOTI 0
 
+# GPS config defaults
+param set-default GPS_UBX_RATE 25
+param set-default GPS_UBX_RAW 1
+param set-default GPS_UBX_RAWX_HZ 5
+param set-default GPS_SAT_INFO 1
+param set-default GPS_DUMP_COMM 1
+
+# CANNODE config default
+param set-default CANNODE_PUB_DUMP 1
+param set-default CANNODE_PUB_SAT 1
+
 safety_button start
 tone_alarm start
