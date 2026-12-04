@@ -454,7 +454,7 @@ int UavcanNode::init(uavcan::NodeID node_id, UAVCAN_DRIVER::BusEvent &bus_events
 	int32_t cannode_pub_dump = 0;
 	param_get(param_find("CANNODE_PUB_DUMP"), &cannode_pub_dump);
 	if (cannode_pub_dump == 1) {
-		_publisher_list.add(new GpsDumpPub(this, _node));
+		_publisher_list.add(new GpsDumpPub(this, _node, _pool_allocator));
 	}
 
 	#endif // CONFIG_UAVCANNODE_RTK_DATA

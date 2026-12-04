@@ -198,6 +198,16 @@ parameters:
       type: boolean
       default: 0
       reboot_required: true
+    GPS_UBX_RAWX_HZ:
+      description:
+        short: u-blox RXM-RAWX output rate
+      type: int32
+      default: 0
+      min: 0
+      max: 25
+      unit: Hz
+      reboot_required: true
+
     GPS_UBX_JAM_DET:
       description:
         short: u-blox GPS jamming detection high sensitivity mode
