@@ -101,9 +101,9 @@ public:
 
 			// The high bit of len marks messages sent to the GPS. Only forward
 			// messages received from the GPS.
-			// if (gps_dump.len & 0x80U) {
-			// 	continue;
-			// }
+			if (gps_dump.len & 0x80U) {
+				continue;
+			}
 
 			const size_t data_length = gps_dump.len & 0x7FU;
 
