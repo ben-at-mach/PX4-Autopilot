@@ -1032,6 +1032,13 @@ GPS::run()
 		param_get(handle, &raw_output);
 	}
 
+	handle = param_find("GPS_UBX_RAWX_HZ");
+	int32_t rawx_hz = 0;
+
+	if (handle != PARAM_INVALID) {
+		param_get(handle, &rawx_hz);
+	}
+
 	handle = param_find("GPS_UBX_PPK");
 	int32_t ppk_output = 0;
 
@@ -1154,6 +1161,7 @@ GPS::run()
 					.rtcm_in_id = rtcm_in_id,
 					.ppk_output = ppk_output > 0,
 					.raw_output = raw_output > 0,
+					.rawx_hz = (uint8_t)(rawx_hz < 0 ? 0 : (rawx_hz > 25 ? 25 : rawx_hz)),
 					.jam_det_sensitivity_hi = jam_det_sensitivity_hi > 0,
 					.mode = ubx_mode,
 				};

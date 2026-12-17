@@ -453,8 +453,30 @@ int UavcanNode::init(uavcan::NodeID node_id, UAVCAN_DRIVER::BusEvent &bus_events
 
 	int32_t cannode_pub_dump = 0;
 	param_get(param_find("CANNODE_PUB_DUMP"), &cannode_pub_dump);
-	if (cannode_pub_dump == 1) {
-		_publisher_list.add(new GpsDumpPub(this, _node));
+	int32_t cannode_pub_rawx = 0;
+	param_get(param_find("CANNODE_PUB_RAWX"), &cannode_pub_rawx);
+	int32_t cannode_pub_sig = 0;
+	param_get(param_find("CANNODE_PUB_SIG"), &cannode_pub_sig);
+	int32_t cannode_pub_rf = 0;
+	param_get(param_find("CANNODE_PUB_RF"), &cannode_pub_rf);
+	uint32_t dump_selection = 0;
+
+	if (cannode_pub_rawx == 1) {
+		dump_selection |= UbxDumpFilter::SelectRawx;
+	}
+
+	if (cannode_pub_sig == 1) {
+		dump_selection |= UbxDumpFilter::SelectNavSig;
+	}
+
+	if (cannode_pub_rf == 1) {
+		dump_selection |= UbxDumpFilter::SelectMonRf;
+	}
+
+	const auto dump_mode = UbxDumpFilter::modeFor(cannode_pub_dump == 1, dump_selection);
+
+	if (dump_mode != GpsDumpPub::Mode::Disabled) {
+		_publisher_list.add(new GpsDumpPub(this, _node, _pool_allocator, dump_mode, dump_selection));
 	}
 
 	#endif // CONFIG_UAVCANNODE_RTK_DATA

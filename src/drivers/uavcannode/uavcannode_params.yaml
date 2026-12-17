@@ -67,6 +67,48 @@ parameters:
       type: boolean
       default: 0
       reboot_required: true
+    CANNODE_PUB_RAWX:
+      description:
+        short: Enable RXM-RAWX GpsDump publication
+        long: |-
+          Exports checksum-valid UBX RXM-RAWX frames using existing GpsDump
+          CAN messages. CANNODE_PUB_DUMP takes precedence when both are enabled.
+          Requires GPS_DUMP_COMM=1 and separately configured receiver RAWX
+          output (GPS_UBX_RAW / GPS_UBX_RAWX_HZ). Does not change receiver
+          configuration or native navigation publications.
+          Supports one local GPS receiver per node.
+      type: boolean
+      default: 0
+      max: 1
+      reboot_required: true
+    CANNODE_PUB_SIG:
+      description:
+        short: Enable NAV-SIG GpsDump publication
+        long: |-
+          Exports checksum-valid UBX NAV-SIG frames using existing GpsDump
+          CAN messages. Can be combined with the other selected exports.
+          CANNODE_PUB_DUMP takes precedence over selected exports.
+          Requires GPS_DUMP_COMM=1 and separately configured receiver
+          NAV-SIG output. Does not change receiver configuration or native
+          navigation publications. Supports one local GPS receiver per node.
+      type: boolean
+      default: 0
+      max: 1
+      reboot_required: true
+    CANNODE_PUB_RF:
+      description:
+        short: Enable MON-RF GpsDump publication
+        long: |-
+          Exports checksum-valid UBX MON-RF frames using existing GpsDump
+          CAN messages. Can be combined with the other selected exports.
+          CANNODE_PUB_DUMP takes precedence over selected exports.
+          Requires GPS_DUMP_COMM=1 and separately configured receiver
+          MON-RF output. Does not change receiver configuration or native
+          navigation publications. Supports one local GPS receiver per node.
+      type: boolean
+      default: 0
+      max: 1
+      reboot_required: true
     CANNODE_PUB_IMU:
       description:
         short: Enable RawIMU pub
