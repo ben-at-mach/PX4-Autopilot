@@ -45,7 +45,7 @@ class UbxDumpFilter
 {
 public:
 	enum class Mode { Disabled, Full, Selected };
-	enum Selection : uint32_t { SelectRawx = 1U };
+	enum Selection : uint32_t { SelectRawx = 1U, SelectNavSig = 2U, SelectMonRf = 4U };
 
 	static constexpr size_t FrameCapacity = 8192;
 	static constexpr size_t ChunkCapacity = 127;
@@ -55,9 +55,9 @@ public:
 	static constexpr uint64_t InputTimeoutUs = 2000000;
 	static constexpr uint64_t OutputTimeoutUs = 1000000;
 
-	static Mode modeFor(bool full, bool rawx)
+	static Mode modeFor(bool full, uint32_t selection)
 	{
-		return full ? Mode::Full : (rawx ? Mode::Selected : Mode::Disabled);
+		return full ? Mode::Full : (selection ? Mode::Selected : Mode::Disabled);
 	}
 
 	struct Input {
@@ -79,7 +79,7 @@ public:
 		uint64_t output_bytes{0};
 		uint64_t complete_frames{0};
 		uint64_t checksum_errors{0};
-		uint64_t malformed_rawx{0};
+		uint64_t malformed_frames{0};
 		uint64_t oversized_frames{0};
 		uint64_t generation_gaps{0};
 		uint64_t missing_records{0};
@@ -95,6 +95,8 @@ public:
 		_last_generation(last_generation)
 	{
 		static_assert(24 + 32 * 255 <= FrameCapacity, "RAWX must fit without measurement truncation");
+		static_assert(16 + 16 * 255 <= FrameCapacity, "NAV-SIG must fit without signal truncation");
+		static_assert(12 + 24 * 255 <= FrameCapacity, "MON-RF must fit without block truncation");
 	}
 
 	UbxDumpFilter(const UbxDumpFilter &) = delete;
@@ -222,7 +224,31 @@ public:
 	}
 
 private:
-	enum class State { Sync1, Sync2, Class, Id, LengthLow, LengthHigh, Payload, ChecksumA, ChecksumB };
+	enum class State { Sync1, Sync2, Class, ResyncClass, Id, LengthLow, LengthHigh, Payload, ChecksumA, ChecksumB };
+
+	struct MessageLayout {
+		uint32_t selection;
+		uint8_t header_size;
+		uint8_t block_size;
+		uint8_t count_offset;
+	};
+
+	static MessageLayout messageLayout(uint8_t message_class, uint8_t message_id)
+	{
+		if (message_class == 0x02 && message_id == 0x15) {
+			return {SelectRawx, 16, 32, 11};
+		}
+
+		if (message_class == 0x01 && message_id == 0x43) {
+			return {SelectNavSig, 8, 16, 5};
+		}
+
+		if (message_class == 0x0A && message_id == 0x38) {
+			return {SelectMonRf, 4, 24, 1};
+		}
+
+		return {};
+	}
 
 	void checksum(uint8_t byte)
 	{
@@ -232,7 +258,7 @@ private:
 
 	bool selected(uint8_t message_class, uint8_t message_id) const
 	{
-		return (_selection & SelectRawx) && message_class == 0x02 && message_id == 0x15;
+		return (_selection & messageLayout(message_class, message_id).selection) != 0;
 	}
 
 	void resetParser()
@@ -281,6 +307,15 @@ private:
 			break;
 
 		case State::Class:
+		case State::ResyncClass:
+
+			// A bad checksum can itself equal the sync pair. Prefer a fresh
+			// sync prefix over treating it as that candidate's message class.
+			if (_state == State::ResyncClass && byte == 0xB5) {
+				_state = State::Sync2;
+				break;
+			}
+
 			_class = byte;
 			checksum(byte);
 			_state = State::Id;
@@ -302,16 +337,18 @@ private:
 				_payload_length |= static_cast<uint16_t>(byte) << 8;
 				checksum(byte);
 				_payload_read = 0;
-				_store = selected(_class, _id);
+				const auto layout = messageLayout(_class, _id);
+				_store = (_selection & layout.selection) != 0;
 
 				if (_store && _payload_length > FrameCapacity - 8) {
 					++_counters.oversized_frames;
 					_store = false;
 				}
 
-				if (_store && (_payload_length < 16 || (_payload_length - 16) % 32 != 0
-					       || _payload_length > 16 + 32 * 255)) {
-					++_counters.malformed_rawx;
+				if (_store && (_payload_length < layout.header_size
+					       || (_payload_length - layout.header_size) % layout.block_size != 0
+					       || _payload_length > layout.header_size + layout.block_size * 255)) {
+					++_counters.malformed_frames;
 					_store = false;
 				}
 
@@ -354,7 +391,9 @@ private:
 		case State::ChecksumB:
 			if (_received_ck_a == _ck_a && byte == _ck_b) {
 				if (_store) {
-					if (_payload_length == 16 + 32 * _frame[6 + 11]) {
+					const auto layout = messageLayout(_class, _id);
+
+					if (_payload_length == layout.header_size + layout.block_size * _frame[6 + layout.count_offset]) {
 						_frame[7 + _payload_length] = byte;
 						_frame_size = _payload_length + 8;
 						_output_offset = 0;
@@ -364,7 +403,7 @@ private:
 						_counters.selected_bytes += _frame_size;
 
 					} else {
-						++_counters.malformed_rawx;
+						++_counters.malformed_frames;
 					}
 
 				} else if (!selected(_class, _id)) {
@@ -380,7 +419,7 @@ private:
 				if (_received_ck_a == 0xB5 && byte == 0x62) {
 					_ck_a = 0;
 					_ck_b = 0;
-					_state = State::Class;
+					_state = State::ResyncClass;
 
 				} else if (byte == 0xB5) {
 					_state = State::Sync2;

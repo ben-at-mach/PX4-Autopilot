@@ -59,7 +59,7 @@ public:
 	using Mode = UbxDumpFilter::Mode;
 
 	GpsDumpPub(px4::WorkItem *work_item, uavcan::INode &node, const uavcan_node::Allocator &allocator,
-		   Mode mode = Mode::Full) :
+		   Mode mode = Mode::Full, uint32_t selection = UbxDumpFilter::SelectRawx) :
 		UavcanPublisherBase(uavcan::equipment::gnss::GpsDump::DefaultDataTypeID),
 		uORB::SubscriptionCallbackWorkItem(work_item, ORB_ID(gps_dump)),
 		uavcan::Publisher<uavcan::equipment::gnss::GpsDump>(node),
@@ -74,11 +74,11 @@ public:
 			void *storage = malloc(sizeof(UbxDumpFilter));
 
 			if (storage) {
-				_filter = new (storage) UbxDumpFilter(UbxDumpFilter::SelectRawx,
+				_filter = new (storage) UbxDumpFilter(selection,
 								      uORB::SubscriptionCallbackWorkItem::get_last_generation());
 
 			} else {
-				PX4_ERR("RAWX CAN export disabled: allocation failed");
+				PX4_ERR("Selected UBX export disabled: allocation failed");
 			}
 		}
 	}
@@ -102,16 +102,19 @@ public:
 			       id());
 		}
 
-		const char *mode_name = "disabled";
-
 		if (_mode == Mode::Full) {
-			mode_name = "full";
+			printf("\tGPS dump mode: full\n");
 
-		} else if (_mode == Mode::Selected) {
-			mode_name = _filter ? "RAWX" : "RAWX disabled (allocation failed)";
+		} else if (_filter) {
+			const uint32_t selection = _filter->selection();
+			printf("\tGPS dump mode: filtered%s%s%s\n",
+			       (selection & UbxDumpFilter::SelectRawx) ? " RAWX" : "",
+			       (selection & UbxDumpFilter::SelectNavSig) ? " NAV-SIG" : "",
+			       (selection & UbxDumpFilter::SelectMonRf) ? " MON-RF" : "");
+
+		} else {
+			printf("\tGPS dump mode: %s\n", _mode == Mode::Selected ? "disabled (allocation failed)" : "disabled");
 		}
-
-		printf("\tGPS dump mode: %s\n", mode_name);
 	}
 
 	void BroadcastAnyUpdates() override
