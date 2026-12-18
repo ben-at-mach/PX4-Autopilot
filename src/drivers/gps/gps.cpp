@@ -933,10 +933,14 @@ GPS::run()
 
 #if defined(CONFIG_GPS_UBX)
 
-	int32_t decode_rawx = 0;
-	handle = param_find("GPS_RAWX_DEC");
+	int32_t raw_output = 0;
+	handle = param_find("GPS_UBX_RAW");
 
-	if (handle != PARAM_INVALID && param_get(handle, &decode_rawx) == 0 && decode_rawx == 1) {
+	if (handle != PARAM_INVALID) {
+		param_get(handle, &raw_output);
+	}
+
+	if (raw_output > 0) {
 		_rawx_report = new sensor_gnss_rawx_s{};
 
 		if (!_rawx_report) {
@@ -1056,13 +1060,6 @@ GPS::run()
 
 	if (handle != PARAM_INVALID) {
 		param_get(handle, &f9p_uart2_baudrate);
-	}
-
-	handle = param_find("GPS_UBX_RAW");
-	int32_t raw_output = 0;
-
-	if (handle != PARAM_INVALID) {
-		param_get(handle, &raw_output);
 	}
 
 	handle = param_find("GPS_UBX_RAWX_HZ");

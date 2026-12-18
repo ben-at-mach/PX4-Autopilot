@@ -192,26 +192,29 @@ parameters:
       type: boolean
       default: 0
       reboot_required: true
-    GPS_RAWX_DEC:
-      description:
-        short: Decode UBX RAWX observations
-        long: |-
-          Publishes complete checksum-validated RXM-RAWX epochs as
-          sensor_gnss_rawx. Does not enable receiver RAWX output or change
-          GPS_DUMP_COMM. Typed DroneCAN export additionally requires
-          CANNODE_PUB_OBS.
-      type: boolean
-      default: 0
-      reboot_required: true
     GPS_UBX_RAW:
       description:
-        short: Enable RAWX + SRBF + SIG ... in gps_dump for QA or PPK workflows
+        short: Enable u-blox RAWX acquisition and decoding
+        long: |-
+          Enables receiver RXM-RAWX output and publishes complete,
+          checksum-validated epochs as sensor_gnss_rawx.
+          Also enables the existing SFRBX, correction-status, NAV-SIG,
+          MON-COMMS, MON-SPAN and NAV-SBAS receiver outputs.
+          Disabling stops these optional outputs on supported receivers
+          and disables RAWX decoding. Native navigation and correction
+          status outputs remain enabled.
+          Typed DroneCAN export is separately controlled by CANNODE_PUB_RAW.
+          Does not enable GPS dump capture or change GPS_SAT_INFO.
       type: boolean
       default: 0
       reboot_required: true
     GPS_UBX_RAWX_HZ:
       description:
         short: u-blox RXM-RAWX output rate
+        long: |-
+          Requested RXM-RAWX rate when GPS_UBX_RAW is enabled.
+          Zero outputs RAWX at every measurement epoch; it does not disable RAWX.
+          Nonzero rates are approximated using an integer measurement divider.
       type: int32
       default: 0
       min: 0

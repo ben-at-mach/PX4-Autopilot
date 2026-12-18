@@ -123,12 +123,10 @@ extern "C" __attribute__((weak)) const char *board_get_uavcan_hw_name(void)
 #if defined(CONFIG_UAVCANNODE_RTK_DATA)
 #include "Publishers/RelPosHeading.hpp"
 #include "Publishers/MovingBaselineData.hpp"
-#include "Publishers/GpsDumpData.hpp"
 #include "Publishers/RawxData.hpp"
 
 #include "Subscribers/MovingBaselineData.hpp"
 #include "Subscribers/RTCMStream.hpp"
-#include "Subscribers/GpsDumpData.hpp"
 #endif // CONFIG_UAVCANNODE_RTK_DATA
 
 #if defined(CONFIG_UAVCANNODE_SERVO_ARRAY_COMMAND)
@@ -452,10 +450,10 @@ int UavcanNode::init(uavcan::NodeID node_id, UAVCAN_DRIVER::BusEvent &bus_events
 		_publisher_list.add(new MovingBaselineDataPub(this, _node));
 	}
 
-	int32_t cannode_pub_obs = 0;
-	param_get(param_find("CANNODE_PUB_OBS"), &cannode_pub_obs);
+	int32_t cannode_pub_raw = 0;
+	param_get(param_find("CANNODE_PUB_RAW"), &cannode_pub_raw);
 
-	if (cannode_pub_obs == 1) {
+	if (cannode_pub_raw == 1) {
 		auto *publisher = new RawxPub(this, _node, _pool_allocator);
 
 		if (publisher) {
@@ -466,35 +464,7 @@ int UavcanNode::init(uavcan::NodeID node_id, UAVCAN_DRIVER::BusEvent &bus_events
 		}
 	}
 
-	int32_t cannode_pub_dump = 0;
-	param_get(param_find("CANNODE_PUB_DUMP"), &cannode_pub_dump);
-	int32_t cannode_pub_rawx = 0;
-	param_get(param_find("CANNODE_PUB_RAWX"), &cannode_pub_rawx);
-	int32_t cannode_pub_sig = 0;
-	param_get(param_find("CANNODE_PUB_SIG"), &cannode_pub_sig);
-	int32_t cannode_pub_rf = 0;
-	param_get(param_find("CANNODE_PUB_RF"), &cannode_pub_rf);
-	uint32_t dump_selection = 0;
-
-	if (cannode_pub_rawx == 1) {
-		dump_selection |= UbxDumpFilter::SelectRawx;
-	}
-
-	if (cannode_pub_sig == 1) {
-		dump_selection |= UbxDumpFilter::SelectNavSig;
-	}
-
-	if (cannode_pub_rf == 1) {
-		dump_selection |= UbxDumpFilter::SelectMonRf;
-	}
-
-	const auto dump_mode = UbxDumpFilter::modeFor(cannode_pub_dump == 1, dump_selection);
-
-	if (dump_mode != GpsDumpPub::Mode::Disabled) {
-		_publisher_list.add(new GpsDumpPub(this, _node, _pool_allocator, dump_mode, dump_selection));
-	}
-
-	#endif // CONFIG_UAVCANNODE_RTK_DATA
+#endif // CONFIG_UAVCANNODE_RTK_DATA
 
 #if defined(CONFIG_UAVCANNODE_SAFETY_BUTTON)
 	_publisher_list.add(new SafetyButton(this, _node));
@@ -550,13 +520,6 @@ int UavcanNode::init(uavcan::NodeID node_id, UAVCAN_DRIVER::BusEvent &bus_events
 
 	if (cannode_sub_rtcm == 1) {
 		_subscriber_list.add(new RTCMStream(_node));
-	}
-
-	int32_t cannode_sub_dump = 0;
-	param_get(param_find("CANNODE_SUB_DUMP"), &cannode_sub_dump);
-
-	if (cannode_sub_dump == 1) {
-		_subscriber_list.add(new GpsDumpData(_node));
 	}
 
 #endif // CONFIG_UAVCANNODE_RTK_DATA

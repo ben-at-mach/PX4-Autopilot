@@ -308,5 +308,17 @@ param_modify_on_import_ret param_modify_on_import(bson_node_t node)
 		}
 	}
 
+	// 2026-12-18: rename the typed RAWX DroneCAN export switch.
+	if ((node->type == bson_type_t::BSON_INT32) && (strcmp("CANNODE_PUB_OBS", node->name) == 0)) {
+		strcpy(node->name, "CANNODE_PUB_RAW");
+		PX4_INFO("migrating %s -> %s", "CANNODE_PUB_OBS", "CANNODE_PUB_RAW");
+		return param_modify_on_import_ret::PARAM_MODIFIED;
+	}
+
+	// GPS_UBX_RAW now controls both receiver output and local RAWX decoding.
+	if (strcmp("GPS_RAWX_DEC", node->name) == 0) {
+		return param_modify_on_import_ret::PARAM_SKIP_IMPORT;
+	}
+
 	return param_modify_on_import_ret::PARAM_NOT_MODIFIED;
 }
