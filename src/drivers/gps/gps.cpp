@@ -234,6 +234,12 @@ private:
 	GPSHelper::Interface		_interface;   					///< interface
 	GPSHelper			*_helper{nullptr};				///< instance of GPS parser
 
+#if defined(CONFIG_GPS_UBX)
+	sensor_gnss_rawx_s		*_rawx_report {nullptr};
+	uORB::PublicationMulti<sensor_gnss_rawx_s> _rawx_pub{ORB_ID(sensor_gnss_rawx)};
+	uint16_t			_rawx_epoch_id{0};
+#endif
+
 	GPS_Sat_Info			*_sat_info{nullptr};				///< instance of GPS sat info data object
 
 	sensor_gps_s			_sensor_gps{};				///< uORB topic for gps position
@@ -502,6 +508,9 @@ GPS::~GPS()
 	delete _dump_to_device;
 	delete _dump_from_device;
 	delete _helper;
+#if defined(CONFIG_GPS_UBX)
+	delete _rawx_report;
+#endif
 }
 
 int GPS::callback(GPSCallbackType type, void *data1, int data2, void *user)
@@ -554,6 +563,19 @@ int GPS::callback(GPSCallbackType type, void *data1, int data2, void *user)
 			gps->publishRelativePosition(*static_cast<sensor_gnss_relative_s *>(data1));
 		}
 
+		break;
+
+	case GPSCallbackType::gotRawxMessage:
+#if defined(CONFIG_GPS_UBX)
+		if (data1 && data2 == sizeof(sensor_gnss_rawx_s)) {
+			auto &report = *static_cast<sensor_gnss_rawx_s *>(data1);
+			report.timestamp = hrt_absolute_time();
+			report.device_id = gps->get_device_id();
+			report.epoch_id = ++gps->_rawx_epoch_id;
+			gps->_rawx_pub.publish(report);
+		}
+
+#endif
 		break;
 
 	case GPSCallbackType::surveyInStatus:
@@ -911,6 +933,17 @@ GPS::run()
 
 #if defined(CONFIG_GPS_UBX)
 
+	int32_t decode_rawx = 0;
+	handle = param_find("GPS_RAWX_DEC");
+
+	if (handle != PARAM_INVALID && param_get(handle, &decode_rawx) == 0 && decode_rawx == 1) {
+		_rawx_report = new sensor_gnss_rawx_s{};
+
+		if (!_rawx_report) {
+			PX4_ERR("RAWX decoding disabled: allocation failed");
+		}
+	}
+
 	int32_t gps_ubx_dynmodel = 7; // default to 7: airborne with <2g acceleration
 	handle = param_find("GPS_UBX_DYNMODEL");
 
@@ -1166,7 +1199,8 @@ GPS::run()
 					.mode = ubx_mode,
 				};
 
-				_helper = new GPSDriverUBX(_interface, &GPS::callback, this, &_sensor_gps, _p_report_sat_info, settings);
+				_helper = new GPSDriverUBX(_interface, &GPS::callback, this, &_sensor_gps, _p_report_sat_info, settings,
+							  _rawx_report);
 
 				set_device_type(DRV_GPS_DEVTYPE_UBX);
 				break;

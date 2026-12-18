@@ -203,6 +203,7 @@ set(msg_files
 	SensorBaro.msg
 	SensorCombined.msg
 	SensorCorrection.msg
+	SensorGnssRawx.msg
 	SensorGnssRelative.msg
 	SensorGnssStatus.msg
 	SensorGps.msg

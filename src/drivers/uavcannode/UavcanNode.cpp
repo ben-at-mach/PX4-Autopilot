@@ -124,6 +124,7 @@ extern "C" __attribute__((weak)) const char *board_get_uavcan_hw_name(void)
 #include "Publishers/RelPosHeading.hpp"
 #include "Publishers/MovingBaselineData.hpp"
 #include "Publishers/GpsDumpData.hpp"
+#include "Publishers/RawxData.hpp"
 
 #include "Subscribers/MovingBaselineData.hpp"
 #include "Subscribers/RTCMStream.hpp"
@@ -449,6 +450,20 @@ int UavcanNode::init(uavcan::NodeID node_id, UAVCAN_DRIVER::BusEvent &bus_events
 
 	if (cannode_pub_mbd == 1) {
 		_publisher_list.add(new MovingBaselineDataPub(this, _node));
+	}
+
+	int32_t cannode_pub_obs = 0;
+	param_get(param_find("CANNODE_PUB_OBS"), &cannode_pub_obs);
+
+	if (cannode_pub_obs == 1) {
+		auto *publisher = new RawxPub(this, _node, _pool_allocator);
+
+		if (publisher) {
+			_publisher_list.add(publisher);
+
+		} else {
+			PX4_ERR("RAWX CAN export disabled: allocation failed");
+		}
 	}
 
 	int32_t cannode_pub_dump = 0;

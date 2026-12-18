@@ -67,6 +67,18 @@ parameters:
       type: boolean
       default: 0
       reboot_required: true
+    CANNODE_PUB_OBS:
+      description:
+        short: Enable typed RAWX observation publication
+        long: |-
+          Exports sensor_gnss_rawx using typed DroneCAN Rawx batches.
+          Requires GPS_RAWX_DEC=1 and separately configured receiver RAWX
+          output. Independent of GPS dump capture and filtered raw exports.
+          Supports one local GPS receiver per node.
+      type: boolean
+      default: 0
+      max: 1
+      reboot_required: true
     CANNODE_PUB_RAWX:
       description:
         short: Enable RXM-RAWX GpsDump publication
