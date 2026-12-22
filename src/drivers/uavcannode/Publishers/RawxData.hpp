@@ -75,7 +75,8 @@ public:
 
 	static bool makeBatch(const sensor_gnss_rawx_s &report, uint16_t first, Message &batch)
 	{
-		if (report.version != 1 || first > report.num_meas || (first == report.num_meas && first != 0)) {
+		if (report.version != 1 || report.num_meas > sensor_gnss_rawx_s::MAX_MEASUREMENTS
+		    || first > report.num_meas || (first == report.num_meas && first != 0)) {
 			return false;
 		}
 
